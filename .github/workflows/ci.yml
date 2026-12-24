@@ -38,6 +38,10 @@ jobs:
           $VELO run --release velogpt.velo generate --model models/shakespeare-char.json --prompt "ROMEO:" --tokens 200 --seed 1
           $VELO run --release velogpt.velo generate --model models/shakespeare-bpe.json --prompt "JULIET:" --tokens 100 --seed 1
           $VELO run velogpt.velo info --model models/shakespeare-char.json
+      - name: Chat with the shipped chat model
+        run: $VELO run --release velogpt.velo chat --seed 1 --say "hello|what is velo|oi, tudo bem?|o que é uma função?"
+      - name: Make the chat conversations
+        run: $VELO run tools/make-chat-data.velo --count 50
       - name: Build the web page
         run: |
           $VELO run tools/build-web.velo --velojs "$RUNNER_TEMP/velo-lang/web/assets/velo.js" --out site

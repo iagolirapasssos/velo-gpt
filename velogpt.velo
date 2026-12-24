@@ -817,6 +817,8 @@ class Tokenizer {
   merges: list = []     # [left, right] pairs, in the order they were learned
   base: int = 0         # how many single-character tokens there are
   index = {}            # character -> id
+  words: bool = false   # true: merges never cross the start of a word or a line
+  cache = {}            # word -> ids, so repeated words are encoded once
 
   fn size() -> int = len(self.pieces)
 
@@ -825,8 +827,7 @@ class Tokenizer {
     for i in 0..self.base { self.index[self.pieces[i]] = i }
   }
 
-  # text -> list of ids. Characters that the tokenizer never saw are skipped.
-  fn encode(text: str) -> list {
+  fn encode_piece(text: str) -> list {
     var ids = []
     for ch in text.chars() {
       let id = self.index[ch]
@@ -834,8 +835,24 @@ class Tokenizer {
     }
     var k = 0
     for pair in self.merges {
+      if len(ids) < 2 { break }
       ids = merge_pair(ids, pair[0], pair[1], self.base + k)
       k += 1
+    }
+    return ids
+  }
+
+  # text -> list of ids. Characters that the tokenizer never saw are skipped.
+  fn encode(text: str) -> list {
+    if not self.words { return self.encode_piece(text) }
+    var ids = []
+    for w in split_words(text) {
+      var part = self.cache[w]
+      if isnil(part) {
+        part = self.encode_piece(w)
+        self.cache[w] = part
+      }
+      for id in part { ids.push(id) }
     }
     return ids
   }
@@ -843,13 +860,31 @@ class Tokenizer {
   fn decode(ids: list) -> str = join([self.pieces[i] for i in ids], "")
   fn piece(id: int) -> str = self.pieces[id]
 
-  fn to_map() = {kind: self.kind, pieces: self.pieces, merges: self.merges, base: self.base}
+  fn to_map() = {kind: self.kind, pieces: self.pieces, merges: self.merges, base: self.base, words: self.words}
 }
 
 fn tokenizer_from_map(m) -> Tokenizer {
-  let t = Tokenizer(m.kind, m.pieces, m.merges, m.base, {})
+  let t = Tokenizer(m.kind, m.pieces, m.merges, m.base, {}, m.words ?? false, {})
   t.build_index()
   return t
+}
+
+# Split text into words for BPE: a space starts a new word (and stays with it),
+# and every line break is a word of its own.
+fn split_words(text: str) -> list {
+  var out = []
+  var cur = ""
+  var prev = ""
+  for ch in text.chars() {
+    if cur != "" and (ch == " " or ch == "\n" or prev == "\n") {
+      out.push(cur)
+      cur = ""
+    }
+    cur += ch
+    prev = ch
+  }
+  if cur != "" { out.push(cur) }
+  return out
 }
 
 # Replace every (a, b) next to each other with `id`.
@@ -877,7 +912,7 @@ fn merge_pair(ids: list, a: int, b: int, id: int) -> list {
 # A tokenizer with one token per different character of the text.
 fn char_tokenizer(text: str) -> Tokenizer {
   let chars = sorted(list(set(text.chars())))
-  let t = Tokenizer("char", chars, [], len(chars), {})
+  let t = Tokenizer("char", chars, [], len(chars), {}, false, {})
   t.build_index()
   return t
 }
@@ -887,20 +922,33 @@ fn char_tokenizer(text: str) -> Tokenizer {
 fn bpe_tokenizer(text: str, merges: int, report = nil) {
   let t = char_tokenizer(text)
   t.kind = "bpe"
-  var ids = t.encode(text)
+  t.words = true
+  # count every different word once, with how often it appears
+  var freq = {}
+  for w in split_words(text) { freq[w] = (freq[w] ?? 0) + 1 }
+  var words = []
+  var counts_of = []
+  for w, c in freq {
+    words.push(t.encode_piece(w))
+    counts_of.push(c)
+  }
   let size: int = t.base + merges
   var counts = zeros_list(size * size)
   for k in 0..merges {
     let v: int = t.base + k
     for i in 0..len(counts) { counts[i] = 0.0 }
-    let n = len(ids) - 1
-    for i in 0..n {
-      let a: int = ids[i]
-      let j = i + 1
-      let b: int = ids[j]
-      let key = a * size + b
-      let cur: float = counts[key]
-      counts[key] = cur + 1.0
+    for wi in 0..len(words) {
+      let w = words[wi]
+      let c: float = counts_of[wi]
+      let n = len(w) - 1
+      for i in 0..n {
+        let a: int = w[i]
+        let j = i + 1
+        let b: int = w[j]
+        let key = a * size + b
+        let cur: float = counts[key]
+        counts[key] = cur + c
+      }
     }
     var best = -1
     var best_count = 1.0
@@ -913,10 +961,13 @@ fn bpe_tokenizer(text: str, merges: int, report = nil) {
     let b: int = best % size
     t.merges.push([a, b])
     t.pieces.push(t.pieces[a] + t.pieces[b])
-    ids = merge_pair(ids, a, b, v)
+    for wi in 0..len(words) {
+      if len(words[wi]) > 1 { words[wi] = merge_pair(words[wi], a, b, v) }
+    }
     if not isnil(report) { report(k + 1, merges, t.pieces[v]) }
   }
-  return {tokenizer: t, ids: ids}
+  t.cache = {}
+  return {tokenizer: t, ids: t.encode(text)}
 }
 
 # ---------------------------------------------------------------------------
@@ -1169,6 +1220,60 @@ class Generator {
 }
 
 # ---------------------------------------------------------------------------
+# Chat: a conversation in the format the chat model learned
+#   User: what the person says
+#   Bot: the answer
+# ---------------------------------------------------------------------------
+
+class Chat {
+  fn init(model: GPT, tokenizer: Tokenizer, seed: int = 42) {
+    self.model = model
+    self.tok = tokenizer
+    self.gen = Generator(model, tokenizer, seed)
+    self.history = ""
+  }
+
+  fn reset() { self.history = "" }
+
+  # the text the model continues: earlier turns (as many as fit) and the new question
+  fn prompt_for(text: str) -> str {
+    var past = self.history
+    let room = self.model.cfg.context - 40
+    loop {
+      let p = past + "User: " + text + "\nBot:"
+      if past == "" or len(self.tok.encode(p)) <= room { return p }
+      # drop the oldest exchange
+      let next = past.find("\nUser: ")
+      past = if next < 0 { "" } else { past[next + 1:] }
+    }
+  }
+
+  # Answer one message. `on_piece` (optional) receives the answer as it is written.
+  fn ask(text: str, temperature: float = 0.5, top_p: float = 0.9, max_tokens: int = 120, on_piece = nil) -> str {
+    let clean = text.strip().replace_all("\n", " ")
+    var logits = self.gen.start(self.prompt_for(clean))
+    var answer = ""
+    for _ in 0..max_tokens {
+      let id = self.gen.sample(logits, temperature, 0, top_p)
+      let piece = self.tok.piece(id)
+      let cut = piece.find("\n")
+      if cut >= 0 {
+        let last = piece[:cut]
+        answer += last
+        if not isnil(on_piece) and last != "" { on_piece(last) }
+        break
+      }
+      answer += piece
+      if not isnil(on_piece) { on_piece(piece) }
+      logits = self.gen.feed(id)
+    }
+    answer = answer.strip()
+    self.history += "User: " + clean + "\nBot: " + answer + "\n"
+    return answer
+  }
+}
+
+# ---------------------------------------------------------------------------
 # Saving and loading (as maps, so the same code works in the terminal and on the web)
 # ---------------------------------------------------------------------------
 
@@ -1198,7 +1303,7 @@ fn model_from_map(m) {
 #
 #   velo run --release velogpt.velo train    [options]   learn from a text file
 #   velo run --release velogpt.velo generate [options]   write text with a model
-#   velo run --release velogpt.velo chat     [options]   write text, prompt after prompt
+#   velo run --release velogpt.velo chat     [options]   talk with a chat model
 #   velo run velogpt.velo test                           check gradients and generation
 #   velo run velogpt.velo info --model FILE              describe a model file
 #
@@ -1230,6 +1335,7 @@ Usage:
       --seed N            random seed (default 1337)
       --resume FILE       continue training a saved model
       --limit N           use only the first N characters of the text
+      --chat yes          the text is conversations ("User: ..." and "Bot: ..." lines)
 
   velo run --release velogpt.velo generate [options]
       --model FILE        model file (default models/shakespeare-char.json)
@@ -1240,7 +1346,11 @@ Usage:
       --top-p X           choose only among the likeliest tokens that add up to X (default 0.95)
       --seed N            random seed (default: different every run)
 
-  velo run --release velogpt.velo chat [same options as generate]
+  velo run --release velogpt.velo chat [options]
+      --model FILE        chat model (default models/chat-en-pt.json)
+      --temperature X     (default 0.5)
+      --top-p X           (default 0.9)
+      --say "A|B"         answer these messages, separated by |, and quit
   velo run velogpt.velo test
   velo run velogpt.velo info --model FILE
 """
@@ -1277,7 +1387,7 @@ fn cmd_train(args: list) {
     data: "data/shakespeare.txt", out: "models/model.json", steps: "2000", batch: "16",
     context: "64", dim: "64", layers: "2", heads: "4", lr: "0.003", warmup: "100",
     tokenizer: "char", merges: "256", "eval-every": "100", "sample-every": "500",
-    seed: "1337", resume: "", limit: "0"
+    seed: "1337", resume: "", limit: "0", chat: "no"
   })
   let steps = int(o.steps)
   let batch = int(o.batch)
@@ -1385,7 +1495,7 @@ fn cmd_train(args: list) {
       print("        validation loss {vl:.4f}")
       if vl < best {
         best = vl
-        save_model_file(o.out, model, tok, {data: o.data, steps: step + 1, val_loss: round(vl, 4), seconds: round((time.perf() - start_time) / 1000.0, 1)})
+        save_model_file(o.out, model, tok, {data: o.data, steps: step + 1, val_loss: round(vl, 4), seconds: round((time.perf() - start_time) / 1000.0, 1), kind: if o.chat == "yes" { "chat" } else { "text" }})
         print("        saved {o.out}")
       }
     }
@@ -1401,32 +1511,53 @@ fn cmd_train(args: list) {
 }
 
 # ----- generate and chat ---------------------------------------------------------
-fn cmd_generate(args: list, chat: bool) {
+fn cmd_generate(args: list) {
   let o = parse_opts(args, {model: "models/shakespeare-char.json", prompt: "\n", tokens: "300", temperature: "0.8", "top-k": "0", "top-p": "0.95", seed: ""})
   let loaded = load_model_file(o.model)
   let seed = if o.seed == "" { floor(time.now()) % 1000000007 } else { int(o.seed) }
   let gen = Generator(loaded.model, loaded.tokenizer, seed)
   let count = int(o.tokens)
-  let temp = float(o.temperature)
-  let top_k = int(o["top-k"])
-  let top_p = float(o["top-p"])
-  fn write(prompt: str) {
-    print(prompt, end: "")
-    let t0 = time.perf()
-    gen.generate(prompt, count, temp, top_k, top_p, fn(piece) { print(piece, end: "") })
-    let ms = time.perf() - t0
-    print("")
-    print("[{count} tokens in {ms / 1000.0:.2f} s]")
+  let prompt = o.prompt.replace_all("\\n", "\n")
+  print(prompt, end: "")
+  let t0 = time.perf()
+  gen.generate(prompt, count, float(o.temperature), int(o["top-k"]), float(o["top-p"]), fn(piece) { print(piece, end: "") })
+  let ms = time.perf() - t0
+  print("")
+  print("[{count} tokens in {ms / 1000.0:.2f} s]")
+}
+
+# ----- chat ---------------------------------------------------------------------
+fn cmd_chat(args: list) {
+  let o = parse_opts(args, {model: "models/chat-en-pt.json", temperature: "0.5", "top-p": "0.9", seed: "", say: ""})
+  let loaded = load_model_file(o.model)
+  if (loaded.info.kind ?? "text") != "chat" {
+    throw Error("{o.model} was not trained for conversations. Use a chat model (trained with --chat yes), or the generate command.")
   }
-  if chat {
-    print("VeloGPT {VERSION}. Type the start of a text and press Enter. An empty line quits.")
-    loop {
-      let line = input("> ")
-      if isnil(line) or line == "" { break }
-      write(line)
+  let seed = if o.seed == "" { floor(time.now()) % 1000000007 } else { int(o.seed) }
+  let chat = Chat(loaded.model, loaded.tokenizer, seed)
+  let temp = float(o.temperature)
+  let top_p = float(o["top-p"])
+  fn answer(text: str) {
+    print("Bot:", end: "")
+    chat.ask(text, temp, top_p, 120, fn(piece) { print(piece, end: "") })
+    print("")
+  }
+  if o.say != "" {
+    for line in o.say.split("|") {
+      print("You: {line.strip()}")
+      answer(line)
     }
-  } else {
-    write(o.prompt.replace_all("\\n", "\n"))
+    return
+  }
+  print("VeloGPT Chat {VERSION} (English and Portuguese). /new starts over, an empty line quits.")
+  loop {
+    let line = input("You: ")
+    if isnil(line) or line.strip() == "" { break }
+    if line.strip() == "/new" {
+      chat.reset()
+      continue
+    }
+    answer(line)
   }
 }
 
@@ -1540,6 +1671,33 @@ fn cmd_test() {
   let g3 = Generator(saved.model, saved.tokenizer, 1)
   check(g3.generate("abc", 5, 0.0) == out, "a saved and loaded model writes the same text")
 
+  # 6. a chat model answers in the "User:" / "Bot:" format and stops at the end of the line
+  let talk = "User: hi\nBot: hello\nUser: bye\nBot: see you\n" * 6
+  let ctok = char_tokenizer(talk)
+  let cids = ctok.encode(talk)
+  let cm = GPT(Config(ctok.size(), 24, 24, 1, 2), 5)
+  let copt = AdamW(cm, 0.01)
+  let crng = Rng(4)
+  for step in 0..150 {
+    var x = []
+    var y = []
+    for _ in 0..4 {
+      let st = crng.below(len(cids) - 25)
+      x = x + cids[st:st + 24]
+      y = y + cids[st + 1:st + 25]
+    }
+    cm.zero_grad()
+    let l = cm.loss(x, y, 4, 24)
+    backward(l)
+    copt.clip(1.0)
+    copt.step(lr_at(step, 150, 0.01, 10))
+  }
+  let chat = Chat(cm, ctok, 1)
+  let a1 = chat.ask("hi", 0.0)
+  let a2 = chat.ask("bye", 0.0)
+  check(a1 == "hello" and a2 == "see you", "chat answers 'hi' with 'hello' and 'bye' with 'see you' (got '{a1}', '{a2}')")
+  check(chat.history == "User: hi\nBot: hello\nUser: bye\nBot: see you\n", "chat keeps the conversation")
+
   if failures > 0 {
     print("{failures} test(s) failed")
     exit(1)
@@ -1558,8 +1716,8 @@ fn main(args: list) {
   try {
     match cmd {
       "train" => cmd_train(rest),
-      "generate" => cmd_generate(rest, false),
-      "chat" => cmd_generate(rest, true),
+      "generate" => cmd_generate(rest),
+      "chat" => cmd_chat(rest),
       "info" => cmd_info(rest),
       "test" => cmd_test(),
       "version" => print("VeloGPT {VERSION}"),

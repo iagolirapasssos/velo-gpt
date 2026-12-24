@@ -7,6 +7,9 @@ use dom
 # ---------------------------------------------------------------------------
 let TEXTS = {
   en: {
+    chat_title: "Chat in English and Portuguese", chat_text: "A small chat model trained on conversations in English and Portuguese, also written only in Velo. It knows greetings, programming, AI, some science and the Velo language. It is small, so keep questions simple.",
+    chat_placeholder: "Type a message", send: "Send", chat_new: "New", chat_loading: "Loading the chat model...", chat_ready: "Answered in <ms> ms.", chat_error: "Could not load the chat model: <e>",
+    chat_tips: ["hello", "what is velo", "tell me a joke", "o que é uma rede neural", "como aprendo a programar"],
     loading: "Compiling the Velo program...",
     tagline: "A generative AI written only in Velo",
     source: "Source",
@@ -31,6 +34,9 @@ let TEXTS = {
     tr_sample: "Sample from your model:", tr_using: "Now using your model in the box above."
   },
   pt: {
+    chat_title: "Chat em inglês e português", chat_text: "Um modelo de conversa pequeno treinado com conversas em inglês e português, também escrito só em Velo. Ele conhece cumprimentos, programação, IA, um pouco de ciência e a linguagem Velo. É pequeno, então faça perguntas simples.",
+    chat_placeholder: "Digite uma mensagem", send: "Enviar", chat_new: "Nova", chat_loading: "Carregando o modelo de conversa...", chat_ready: "Respondido em <ms> ms.", chat_error: "Não foi possível carregar o modelo de conversa: <e>",
+    chat_tips: ["oi, tudo bem?", "o que é a velo", "me conte uma piada", "what is a neural network", "how do i learn programming"],
     loading: "Compilando o programa em Velo...",
     tagline: "Uma IA generativa escrita só em Velo",
     source: "Código",
@@ -55,6 +61,9 @@ let TEXTS = {
     tr_sample: "Exemplo do seu modelo:", tr_using: "Agora o seu modelo está na caixa acima."
   },
   es: {
+    chat_title: "Chat en inglés y portugués", chat_text: "Un modelo de conversación pequeño entrenado con conversaciones en inglés y portugués, también escrito solo en Velo. Conoce saludos, programación, IA, algo de ciencia y el lenguaje Velo. Es pequeño, así que haz preguntas simples (no habla español).",
+    chat_placeholder: "Escribe un mensaje", send: "Enviar", chat_new: "Nueva", chat_loading: "Cargando el modelo de conversación...", chat_ready: "Respondido en <ms> ms.", chat_error: "No se pudo cargar el modelo de conversación: <e>",
+    chat_tips: ["hello", "what is velo", "tell me a joke", "o que é inteligência artificial", "me conte uma piada"],
     loading: "Compilando el programa en Velo...",
     tagline: "Una IA generativa escrita solo en Velo",
     source: "Código",
@@ -95,6 +104,11 @@ fn apply_lang() {
     let t = TEXTS[page.lang][key]
     if not isnil(t) { node.textContent = t }
   }
+  for node in dom.all("[data-i18n-ph]") {
+    let t = TEXTS[page.lang][node.getAttribute("data-i18n-ph")]
+    if not isnil(t) { node.setAttribute("placeholder", t) }
+  }
+  show_chat_tips()
   document.documentElement.lang = page.lang
   show_stats()
 }
@@ -332,6 +346,59 @@ fn save_trained() {
   dom.remove(a)
 }
 
+
+# ---------------------------------------------------------------------------
+# Chat
+# ---------------------------------------------------------------------------
+var talk = {chat: nil, loading: false}
+
+fn add_bubble(kind: str, text: str) {
+  let log = dom.get("#chat_log")
+  let b = dom.create("div", {class: "msg " + kind}, text)
+  dom.add(log, b)
+  log.scrollTop = log.scrollHeight
+  return b
+}
+
+fn show_chat_tips() {
+  let box = dom.get("#chat_suggest")
+  if isnil(box) { return }
+  box.textContent = ""
+  for tip in TEXTS[page.lang].chat_tips {
+    let btn = dom.create("button", {}, tip)
+    dom.on(btn, "click", fn(e) { send_chat(tip) })
+    dom.add(box, btn)
+  }
+}
+
+async fn load_chat() {
+  if not isnil(talk.chat) or talk.loading { return }
+  talk.loading = true
+  dom.text("#chat_status", tr("chat_loading"))
+  try {
+    let m = await fetch_json("models/chat-en-pt.json")
+    let loaded = model_from_map(m)
+    talk.chat = Chat(loaded.model, loaded.tokenizer, floor(performance.now()) % 100000)
+    dom.text("#chat_status", "")
+  } catch e {
+    dom.text("#chat_status", tr("chat_error").replace_all("<e>", str(e.message)))
+  }
+  talk.loading = false
+}
+
+async fn send_chat(text: str) {
+  let msg = text.strip()
+  if msg == "" { return }
+  dom.value("#chat_input", "")
+  add_bubble("user", msg)
+  if isnil(talk.chat) { await load_chat() }
+  if isnil(talk.chat) { return }
+  let t0 = performance.now()
+  let answer = talk.chat.ask(msg, 0.5, 0.9)
+  add_bubble("bot", if answer == "" { "..." } else { answer })
+  dom.text("#chat_status", tr("chat_ready").replace_all("<ms>", "{performance.now() - t0:.0f}"))
+}
+
 # ---------------------------------------------------------------------------
 # Start
 # ---------------------------------------------------------------------------
@@ -380,6 +447,16 @@ dom.on("#train_use", "click", fn(e) {
   dom.value("#prompt", dom.value("#train_text")[:12])
   dom.text("#status", tr("tr_using"))
   window.scrollTo({top: 0, behavior: "smooth"})
+})
+
+dom.on("#chat_send", "click", fn(e) { send_chat(dom.value("#chat_input")) })
+dom.on("#chat_input", "keydown", fn(e) {
+  if e.key == "Enter" { send_chat(dom.value("#chat_input")) }
+})
+dom.on("#chat_new", "click", fn(e) {
+  if not isnil(talk.chat) { talk.chat.reset() }
+  dom.text("#chat_log", "")
+  dom.text("#chat_status", "")
 })
 
 dom.remove("#velo-loading")

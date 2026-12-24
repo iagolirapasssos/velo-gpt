@@ -1,0 +1,78 @@
+# Writes data/chat.txt, the conversations VeloGPT Chat learns from,
+# from the intents in data/chat-intents.json (English and Portuguese).
+#
+#   velo run tools/make-chat-data.velo [--count 6000] [--seed 7]
+use fs
+use json
+
+var count = 6000
+var seed = 7
+var i = 0
+while i < len(argv) {
+  if argv[i] == "--count" { count = int(argv[i + 1]) }
+  if argv[i] == "--seed" { seed = int(argv[i + 1]) }
+  i += 2
+}
+
+# a tiny random generator (xorshift32) so the file is the same every time
+var state = seed * 2654435 + 12345
+fn rand_below(n: int) -> int {
+  var x: int = state
+  x = x ^ (x << 13)
+  x = x ^ ((x >> 17) & 32767)
+  x = x ^ (x << 5)
+  state = x | 0
+  return (state & 2147483647) % n
+}
+fn pick(xs: list) = xs[rand_below(len(xs))]
+
+let data = json.parse(fs.read("data/chat-intents.json"))
+let intents = data.intents
+let by_id = {}
+for it in intents { by_id[it.id] = it }
+let openers = ["greet", "greet", "greet", "how_are_you"]
+let closers = ["thanks", "bye"]
+let middle = [it.id for it in intents if not (it.id in ["greet", "bye", "fine"])]
+let question_words = ["what", "how", "who", "where", "when", "why", "do ", "are ", "is ", "can ", "o que", "como", "quem", "onde", "quando", "por que", "qual", "quais", "quantos", "você", "a que", "do que", "posso", "pode"]
+
+# small changes to what the person types, so the model sees variety
+fn vary(text: str) -> str {
+  var t = text
+  let r = rand_below(10)
+  if r < 4 { t = t[0].upper() + t[1:] }
+  var is_question = false
+  for w in question_words {
+    if t.lower().starts_with(w) { is_question = true }
+  }
+  let end = rand_below(10)
+  if is_question and end < 7 { t = t + "?" }
+  else if not is_question and end < 2 { t = t + "!" }
+  else if not is_question and end < 4 { t = t + "." }
+  return t
+}
+
+fn exchange(id: str, lang: str) -> str {
+  let side = by_id[id][lang]
+  return "User: " + vary(pick(side.user)) + "\nBot: " + pick(side.bot) + "\n"
+}
+
+var out = []
+for _ in 0..count {
+  let lang = if rand_below(2) == 0 { "en" } else { "pt" }
+  var conv = ""
+  if rand_below(10) < 6 {
+    let first = pick(openers)
+    conv += exchange(first, lang)
+    if first == "how_are_you" or rand_below(4) == 0 {
+      if first == "greet" { conv += exchange("how_are_you", lang) }
+      conv += exchange("fine", lang)
+    }
+  }
+  let turns = 1 + rand_below(3)
+  for _ in 0..turns { conv += exchange(pick(middle), lang) }
+  if rand_below(10) < 4 { conv += exchange(pick(closers), lang) }
+  out.push(conv)
+}
+let text = join(out, "\n")
+fs.write("data/chat.txt", text)
+print("Wrote data/chat.txt: {count} conversations, {len(text)} characters")

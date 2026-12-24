@@ -65,6 +65,15 @@ canvas { width: 100%; height: 160px; background: #0b0e1b; border: 1px solid var(
 .small { font-size: 13px; color: var(--muted); }
 pre.code { background: #0b0e1b; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; overflow: auto; font: 13px/1.55 "JetBrains Mono", monospace; }
 footer { text-align: center; color: var(--muted); font-size: 13px; padding: 30px 16px 40px; }
+.chat-log { height: 340px; overflow: auto; display: flex; flex-direction: column; gap: 10px; background: #0b0e1b; border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+.msg { max-width: 80%; padding: 9px 13px; border-radius: 14px; white-space: pre-wrap; word-break: break-word; }
+.msg.user { align-self: flex-end; background: linear-gradient(135deg, var(--accent), #6c5ce7); color: #fff; border-bottom-right-radius: 4px; }
+.msg.bot { align-self: flex-start; background: var(--panel2); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+.chat-row { display: flex; gap: 10px; margin-top: 12px; }
+.chat-row input { flex: 1; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; color: var(--text); font: inherit; }
+.chat-row input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.suggest { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.suggest button { padding: 5px 10px; font-size: 13px; border-radius: 999px; }
 #velo-loading { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); z-index: 50; color: var(--muted); }
 </style>
 <script src="velo.js"></script>
@@ -147,6 +156,19 @@ footer { text-align: center; color: var(--muted); font-size: 13px; padding: 30px
   </aside>
 
   <section class="card wide">
+    <h3><span class="ms">forum</span> <span data-i18n="chat_title">Chat in English and Portuguese</span></h3>
+    <p class="small" data-i18n="chat_text">A small chat model trained on conversations in English and Portuguese, also written only in Velo. It knows greetings, programming, AI, some science and the Velo language. It is small, so keep questions simple.</p>
+    <div class="chat-log" id="chat_log" aria-live="polite"></div>
+    <div class="suggest" id="chat_suggest"></div>
+    <div class="chat-row">
+      <input id="chat_input" type="text" autocomplete="off" data-i18n-ph="chat_placeholder" placeholder="Type a message">
+      <button class="primary" id="chat_send"><span class="ms">send</span> <span data-i18n="send">Send</span></button>
+      <button id="chat_new" title="New conversation"><span class="ms">refresh</span> <span data-i18n="chat_new">New</span></button>
+    </div>
+    <div class="status" id="chat_status"></div>
+  </section>
+
+  <section class="card wide">
     <h3><span class="ms">model_training</span> <span data-i18n="train_title">Train a tiny model on your own text</span></h3>
     <p class="small" data-i18n="train_text">Paste any text (a poem, song lyrics you wrote, your notes) and train a small model right here. The training loop, the gradients and the optimizer are the same Velo code used to train the models above.</p>
     <div class="train-grid">
@@ -179,7 +201,8 @@ footer { text-align: center; color: var(--muted); font-size: 13px; padding: 30px
   <section class="card wide">
     <h3><span class="ms">terminal</span> <span data-i18n="cli_title">Run it on your computer</span></h3>
     <p class="small" data-i18n="cli_text">Install Velo, download this repository and train or generate from the terminal:</p>
-    <pre class="code">velo run --release velogpt.velo generate --prompt "ROMEO:"
+    <pre class="code">velo run --release velogpt.velo chat
+velo run --release velogpt.velo generate --prompt "ROMEO:"
 velo run --release velogpt.velo train --data my-text.txt --out models/my-model.json
 velo run --release velogpt.velo generate --model models/my-model.json --prompt "Once"</pre>
   </section>

@@ -17,6 +17,31 @@ Of with it be in the gounders ready,
 Your prinks henry bear, thouse words and I have incour lead.
 ```
 
+## Chat in English and Portuguese
+
+VeloGPT Chat is a small conversation model trained on [`data/chat.txt`](data/chat.txt): thousands of short conversations in English and Portuguese, made by [`tools/make-chat-data.velo`](tools/make-chat-data.velo) from the topics in [`data/chat-intents.json`](data/chat-intents.json) (greetings, programming, AI, some science, the Velo language, jokes). Talk to it on the [web page](https://iagolirapasssos.github.io/velo-gpt/) or in the terminal:
+
+```text
+$ velo run --release velogpt.velo chat
+You: hello
+Bot: Hello! How can I help you today?
+You: what is a neural network?
+Bot: A neural network is a big function with many numbers called weights. Training adjusts the weights.
+You: tell me a joke
+Bot: Why do programmers like dark mode? Because light attracts bugs!
+You: o que é uma variável?
+Bot: Uma variável é como uma caixa com etiqueta. Você guarda um valor e usa a etiqueta para achar.
+You: quem te criou?
+Bot: O Prof. Iago Lira me criou com a Velo, a linguagem de programação dele.
+```
+
+It answers well inside those topics and guesses outside them, because it is tiny and learned from a small set of conversations. To teach it more, add topics to `data/chat-intents.json`, run `velo run tools/make-chat-data.velo` and train again:
+
+```sh
+velo run --release velogpt.velo train --data data/chat.txt --chat yes --tokenizer bpe --merges 384 --context 96 --dim 64 --layers 2 --heads 4 --batch 12 --steps 2000 --out models/my-chat.json
+velo run --release velogpt.velo chat --model models/my-chat.json
+```
+
 ## What is inside
 
 | Part | What it does |
@@ -28,6 +53,7 @@ Your prinks henry bear, thouse words and I have incour lead.
 | `AdamW`, `lr_at` | the AdamW optimizer with weight decay, gradient clipping, warm-up and cosine learning-rate decay |
 | `Tokenizer` | a character tokenizer, and a byte-pair encoding (BPE) tokenizer that learns word pieces from your text |
 | `Generator` | text generation one token at a time with a key/value cache, temperature, top-k and top-p sampling |
+| `Chat` | conversations: keeps the earlier turns that fit in the context and stops each answer at the end of its line |
 | `model_to_map`, `model_from_map` | save and load models as JSON |
 
 The model part uses only Velo's standard `math` module (`exp`, `sqrt`, `tanh`, `log`, `cos`). The terminal commands also use `fs`, `json` and `time` to read and write files, and the web page uses `dom`.
@@ -37,14 +63,21 @@ Every gradient is checked against a numerical estimate by `velo run velogpt.velo
 ## Quick start
 
 1. Install Velo: download the `velo` program for your system from the [Velo releases](https://github.com/iagolirapasssos/velo-lang/releases/latest), or see [the install guide](https://iagolirapasssos.github.io/velo-lang/#install).
-2. Download this repository (green **Code** button, then **Download ZIP**, or `git clone https://github.com/iagolirapasssos/velo-gpt`).
-3. In the folder of the repository:
+2. Download this repository and open a terminal in its folder (the commands need `velogpt.velo` and the `models` folder next to you):
+
+```sh
+git clone https://github.com/iagolirapasssos/velo-gpt
+cd velo-gpt
+```
+
+   Without git: green **Code** button, **Download ZIP**, unzip it and open the `velo-gpt-main` folder in the terminal.
+3. Run it:
 
 ```sh
 # write text with the model that comes with the repository
 velo run --release velogpt.velo generate --prompt "ROMEO:"
 
-# keep writing, prompt after prompt
+# talk with the chat model, in English or Portuguese
 velo run --release velogpt.velo chat
 
 # check that everything works (gradients, cache, tokenizers, learning, saving)
@@ -74,6 +107,8 @@ velo run --release velogpt.velo train --tokenizer bpe --merges 256 --steps 3000 
 ```
 
 The two losses can't be compared directly: a word piece holds about two characters, so it is harder to guess than one character.
+
+[`models/chat-en-pt.json`](models/chat-en-pt.json) is the chat model: 2 layers, 4 heads, width 64, a context of 96 word pieces (467 tokens in its vocabulary, learned from the conversations), trained for 2,000 steps in about 73 minutes, validation loss 0.37.
 
 Write with the BPE model:
 
@@ -110,6 +145,9 @@ These are small models (about 110 and 150 thousand parameters, about 1 MB each a
 | `--seed N` | 1337 | random seed |
 | `--resume FILE` | | continue training a saved model |
 | `--limit N` | | use only the first N characters of the text |
+| `--chat yes` | | the text is conversations (`User:` and `Bot:` lines); the model is saved as a chat model |
+
+Chat options: `--model`, `--temperature`, `--top-p`, `--seed` and `--say "hi|what is velo"` (answer these messages and quit). Inside the chat, `/new` starts a new conversation.
 
 Generation options: `--model`, `--prompt`, `--tokens`, `--temperature` (0 always picks the most likely token), `--top-k`, `--top-p` and `--seed`.
 
