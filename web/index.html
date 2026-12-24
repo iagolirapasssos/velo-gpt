@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VeloGPT - a generative AI written only in Velo</title>
+<meta name="description" content="VeloGPT is a small GPT-style language model written entirely in the Velo programming language: tensors, gradients, transformer, tokenizer, training and text generation. It runs in your browser.">
+<meta name="theme-color" content="#0f1222">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400,0..1,0">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%236c5ce7'/%3E%3Cpath d='M16 18l16 30 16-30' stroke='white' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+:root {
+  --bg: #0f1222; --panel: #171b31; --panel2: #1e2340; --line: #2b3157; --text: #e8eaf6; --muted: #9aa0c3;
+  --accent: #8b7cff; --accent2: #3ad1c5; --warn: #ffb86b; --radius: 14px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 Inter, system-ui, sans-serif; }
+a { color: var(--accent2); }
+.ms { font-family: "Material Symbols Rounded"; font-weight: normal; font-style: normal; font-size: 20px; line-height: 1; display: inline-block; vertical-align: middle; font-variation-settings: "FILL" 0, "wght" 400; }
+header { display: flex; align-items: center; gap: 14px; padding: 16px 24px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: rgba(15,18,34,.92); backdrop-filter: blur(8px); z-index: 5; }
+.logo { width: 38px; height: 38px; border-radius: 11px; background: linear-gradient(135deg, var(--accent), var(--accent2)); display: grid; place-items: center; }
+.logo .ms { color: #fff; font-size: 24px; }
+header h1 { font-size: 19px; margin: 0; font-weight: 700; letter-spacing: -.01em; }
+header .sub { color: var(--muted); font-size: 13px; }
+header .grow { flex: 1; }
+select, input[type=number], textarea, button { font: inherit; color: var(--text); }
+select { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; }
+.icon-link { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); text-decoration: none; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line); }
+.icon-link:hover { color: var(--text); border-color: var(--accent); }
+main { max-width: 1180px; margin: 0 auto; padding: 24px; display: grid; grid-template-columns: 1fr 340px; gap: 20px; }
+@media (max-width: 920px) { main { grid-template-columns: 1fr; padding: 16px; } header { flex-wrap: wrap; } }
+.hero { grid-column: 1 / -1; padding: 22px 24px; border-radius: var(--radius); background: radial-gradient(1200px 300px at 0 0, rgba(139,124,255,.22), transparent), var(--panel); border: 1px solid var(--line); }
+.hero h2 { margin: 0 0 6px; font-size: 26px; letter-spacing: -.02em; }
+.hero p { margin: 0; color: var(--muted); max-width: 820px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.chip { display: inline-flex; gap: 6px; align-items: center; padding: 5px 10px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.chip .ms { font-size: 17px; color: var(--accent2); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; }
+.card h3 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+.card h3 .ms { color: var(--accent); }
+textarea { width: 100%; min-height: 78px; resize: vertical; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 14px; }
+textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); background: var(--panel2); padding: 9px 14px; border-radius: 10px; cursor: pointer; font-weight: 500; }
+button:hover { border-color: var(--accent); }
+button.primary { background: linear-gradient(135deg, var(--accent), #6c5ce7); border-color: transparent; color: #fff; }
+button:disabled { opacity: .5; cursor: default; }
+.out { margin-top: 14px; min-height: 260px; max-height: 60vh; overflow: auto; white-space: pre-wrap; word-break: break-word; background: #0b0e1b; border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; font: 14px/1.6 "JetBrains Mono", ui-monospace, monospace; }
+.out b { color: var(--accent2); font-weight: 500; }
+.status { color: var(--muted); font-size: 13px; margin-top: 8px; min-height: 20px; }
+.ctl { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; align-items: center; margin-bottom: 12px; }
+.ctl label { font-size: 13px; color: var(--muted); }
+.ctl output { font: 13px "JetBrains Mono", monospace; color: var(--text); }
+.ctl input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
+.stat { display: flex; justify-content: space-between; border-bottom: 1px dashed var(--line); padding: 6px 0; font-size: 13px; }
+.stat span:first-child { color: var(--muted); }
+.side { display: flex; flex-direction: column; gap: 20px; }
+.wide { grid-column: 1 / -1; }
+.train-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+@media (max-width: 920px) { .train-grid { grid-template-columns: 1fr; } }
+canvas { width: 100%; height: 160px; background: #0b0e1b; border: 1px solid var(--line); border-radius: 12px; }
+.small { font-size: 13px; color: var(--muted); }
+pre.code { background: #0b0e1b; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; overflow: auto; font: 13px/1.55 "JetBrains Mono", monospace; }
+footer { text-align: center; color: var(--muted); font-size: 13px; padding: 30px 16px 40px; }
+#velo-loading { position: fixed; inset: 0; display: grid; place-items: center; background: var(--bg); z-index: 50; color: var(--muted); }
+</style>
+<script src="velo.js"></script>
+</head>
+<body>
+<div id="velo-loading"><div><span class="ms">hourglass_top</span> <span data-i18n="loading">Compiling the Velo program...</span></div></div>
+<header>
+  <div class="logo"><span class="ms">neurology</span></div>
+  <div>
+    <h1>VeloGPT</h1>
+    <div class="sub" data-i18n="tagline">A generative AI written only in Velo</div>
+  </div>
+  <div class="grow"></div>
+  <label class="small" for="lang"><span class="ms">translate</span></label>
+  <select id="lang" aria-label="Language">
+    <option value="en">English</option>
+    <option value="pt">Português</option>
+    <option value="es">Español</option>
+  </select>
+  <a class="icon-link" href="https://github.com/iagolirapasssos/velo-gpt"><span class="ms">code</span> <span data-i18n="source">Source</span></a>
+</header>
+
+<main>
+  <section class="hero">
+    <h2 data-i18n="hero_title">A small GPT, from scratch, in Velo</h2>
+    <p data-i18n="hero_text">Every part of this model is Velo code: the matrices, the automatic gradients, the transformer layers, the tokenizer, the optimizer and the sampler. This page compiles that code in your browser and runs it here, with no server.</p>
+    <div class="chips">
+      <span class="chip"><span class="ms">grid_on</span> <span data-i18n="chip1">Tensors and autograd</span></span>
+      <span class="chip"><span class="ms">hub</span> <span data-i18n="chip2">Multi-head attention</span></span>
+      <span class="chip"><span class="ms">text_fields</span> <span data-i18n="chip3">Character and BPE tokenizers</span></span>
+      <span class="chip"><span class="ms">speed</span> <span data-i18n="chip4">Key/value cache</span></span>
+      <span class="chip"><span class="ms">school</span> <span data-i18n="chip5">AdamW training</span></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h3><span class="ms">edit_note</span> <span data-i18n="write_title">Write with the model</span></h3>
+    <textarea id="prompt" spellcheck="false">ROMEO:</textarea>
+    <div class="row">
+      <button class="primary" id="go"><span class="ms">play_arrow</span> <span data-i18n="generate">Generate</span></button>
+      <button id="stop" disabled><span class="ms">stop</span> <span data-i18n="stop">Stop</span></button>
+      <button id="copy"><span class="ms">content_copy</span> <span data-i18n="copy">Copy</span></button>
+      <button id="clear"><span class="ms">delete_sweep</span> <span data-i18n="clear">Clear</span></button>
+    </div>
+    <div class="out" id="out" aria-live="polite"></div>
+    <div class="status" id="status"></div>
+  </section>
+
+  <aside class="side">
+    <section class="card">
+      <h3><span class="ms">tune</span> <span data-i18n="settings">Settings</span></h3>
+      <div class="ctl">
+        <label for="model" data-i18n="model">Model</label><span></span>
+        <select id="model" style="grid-column: 1 / -1">
+          <option value="models/shakespeare-bpe.json" data-i18n="model_bpe">Shakespeare, word pieces (BPE)</option>
+          <option value="models/shakespeare-char.json" data-i18n="model_char">Shakespeare, one token per letter</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label for="tokens" data-i18n="length">Length (tokens)</label><output id="tokens_v">400</output>
+        <input type="range" id="tokens" min="20" max="2000" step="10" value="400">
+      </div>
+      <div class="ctl">
+        <label for="temp" data-i18n="temperature">Temperature</label><output id="temp_v">0.80</output>
+        <input type="range" id="temp" min="0" max="2" step="0.05" value="0.8">
+      </div>
+      <div class="ctl">
+        <label for="topp" data-i18n="topp">Top-p</label><output id="topp_v">0.95</output>
+        <input type="range" id="topp" min="0.05" max="1" step="0.05" value="0.95">
+      </div>
+      <div class="ctl">
+        <label for="topk" data-i18n="topk">Top-k (0 = all)</label><output id="topk_v">0</output>
+        <input type="range" id="topk" min="0" max="100" step="1" value="0">
+      </div>
+    </section>
+    <section class="card">
+      <h3><span class="ms">monitoring</span> <span data-i18n="about_model">About this model</span></h3>
+      <div id="stats" class="small"></div>
+    </section>
+  </aside>
+
+  <section class="card wide">
+    <h3><span class="ms">model_training</span> <span data-i18n="train_title">Train a tiny model on your own text</span></h3>
+    <p class="small" data-i18n="train_text">Paste any text (a poem, song lyrics you wrote, your notes) and train a small model right here. The training loop, the gradients and the optimizer are the same Velo code used to train the models above.</p>
+    <div class="train-grid">
+      <div>
+        <textarea id="train_text" style="min-height: 170px" spellcheck="false"></textarea>
+        <div class="row">
+          <button class="primary" id="train_go"><span class="ms">bolt</span> <span data-i18n="train_start">Train</span></button>
+          <button id="train_stop" disabled><span class="ms">stop</span> <span data-i18n="stop">Stop</span></button>
+          <button id="train_use" disabled><span class="ms">chat</span> <span data-i18n="train_use">Use this model above</span></button>
+          <button id="train_save" disabled><span class="ms">download</span> <span data-i18n="train_save">Download model</span></button>
+        </div>
+        <div class="row small">
+          <label for="train_steps" data-i18n="train_steps">Steps</label>
+          <input type="number" id="train_steps" value="600" min="10" max="20000" step="10" style="width: 90px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px">
+          <label for="train_size" data-i18n="train_size">Size</label>
+          <select id="train_size">
+            <option value="tiny" data-i18n="size_tiny">Tiny (fast)</option>
+            <option value="small" data-i18n="size_small">Small</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <canvas id="chart" width="560" height="160" aria-label="Loss chart"></canvas>
+        <div class="status" id="train_status"></div>
+        <div class="out" id="train_out" style="min-height: 90px; max-height: 200px"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card wide">
+    <h3><span class="ms">terminal</span> <span data-i18n="cli_title">Run it on your computer</span></h3>
+    <p class="small" data-i18n="cli_text">Install Velo, download this repository and train or generate from the terminal:</p>
+    <pre class="code">velo run --release train.velo --data data/shakespeare.txt --out models/my-model.json
+velo run --release generate.velo --model models/my-model.json --prompt "ROMEO:"</pre>
+  </section>
+</main>
+<footer><span data-i18n="footer">Made with Velo by Prof. Iago Lira.</span> <a href="https://github.com/iagolirapasssos/velo-lang">Velo</a> · <a href="https://github.com/iagolirapasssos/velo-gpt">VeloGPT</a></footer>
+
+<script type="text/velo" data-release>
+/*VELOGPT_SOURCE*/
+</script>
+</body>
+</html>

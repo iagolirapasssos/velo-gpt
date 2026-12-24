@@ -1,0 +1,386 @@
+# The VeloGPT web page. tools/build-web.velo joins this file to the model part of velogpt.velo,
+# so every name of the library (GPT, Generator, Tokenizer, ...) is available here.
+use dom
+
+# ---------------------------------------------------------------------------
+# Texts in English, Portuguese and Spanish
+# ---------------------------------------------------------------------------
+let TEXTS = {
+  en: {
+    loading: "Compiling the Velo program...",
+    tagline: "A generative AI written only in Velo",
+    source: "Source",
+    hero_title: "A small GPT, from scratch, in Velo",
+    hero_text: "Every part of this model is Velo code: the matrices, the automatic gradients, the transformer layers, the tokenizer, the optimizer and the sampler. This page compiles that code in your browser and runs it here, with no server.",
+    chip1: "Tensors and autograd", chip2: "Multi-head attention", chip3: "Character and BPE tokenizers", chip4: "Key/value cache", chip5: "AdamW training",
+    write_title: "Write with the model", generate: "Generate", stop: "Stop", copy: "Copy", clear: "Clear",
+    settings: "Settings", model: "Model", model_char: "Shakespeare, one token per letter", model_bpe: "Shakespeare, word pieces (BPE)",
+    length: "Length (tokens)", temperature: "Temperature", topp: "Top-p", topk: "Top-k (0 = all)",
+    about_model: "About this model",
+    train_title: "Train a tiny model on your own text",
+    train_text: "Paste any text (a poem, song lyrics you wrote, your notes) and train a small model right here. The training loop, the gradients and the optimizer are the same Velo code used to train the models above.",
+    train_start: "Train", train_use: "Use this model above", train_save: "Download model", train_steps: "Steps", train_size: "Size",
+    size_tiny: "Tiny (fast)", size_small: "Small",
+    cli_title: "Run it on your computer", cli_text: "Install Velo, download this repository and train or generate from the terminal:",
+    footer: "Made with Velo by Prof. Iago Lira.",
+    loading_model: "Loading the model...", ready: "Ready.", writing: "Writing...", done: "<n> tokens in <s> s (<r> tokens per second).",
+    copied: "Copied.", load_error: "Could not load the model: <e>",
+    st_params: "Parameters", st_layers: "Layers", st_heads: "Attention heads", st_dim: "Width", st_context: "Context (tokens)", st_vocab: "Vocabulary", st_tok: "Tokenizer", st_steps: "Training steps", st_loss: "Validation loss", st_time: "Training time",
+    tok_char: "letters", tok_bpe: "word pieces (BPE)",
+    tr_short: "The text is too short. Paste at least <n> characters.", tr_step: "Step <i> of <n>, loss <l>, <ms> ms per step", tr_done: "Finished: loss <l> after <n> steps in <s> s.", tr_stopped: "Stopped at step <i>.",
+    tr_sample: "Sample from your model:", tr_using: "Now using your model in the box above."
+  },
+  pt: {
+    loading: "Compilando o programa em Velo...",
+    tagline: "Uma IA generativa escrita só em Velo",
+    source: "Código",
+    hero_title: "Um GPT pequeno, do zero, em Velo",
+    hero_text: "Cada parte deste modelo é código Velo: as matrizes, os gradientes automáticos, as camadas do transformer, o tokenizador, o otimizador e o amostrador. Esta página compila esse código no seu navegador e roda tudo aqui, sem servidor.",
+    chip1: "Tensores e autograd", chip2: "Atenção com várias cabeças", chip3: "Tokenizadores por letra e BPE", chip4: "Cache de chaves e valores", chip5: "Treino com AdamW",
+    write_title: "Escreva com o modelo", generate: "Gerar", stop: "Parar", copy: "Copiar", clear: "Limpar",
+    settings: "Ajustes", model: "Modelo", model_char: "Shakespeare, um token por letra", model_bpe: "Shakespeare, pedaços de palavra (BPE)",
+    length: "Tamanho (tokens)", temperature: "Temperatura", topp: "Top-p", topk: "Top-k (0 = todos)",
+    about_model: "Sobre este modelo",
+    train_title: "Treine um modelo pequeno com o seu texto",
+    train_text: "Cole qualquer texto (um poema, uma letra que você escreveu, suas anotações) e treine um modelo pequeno aqui mesmo. O laço de treino, os gradientes e o otimizador são o mesmo código Velo usado para treinar os modelos acima.",
+    train_start: "Treinar", train_use: "Usar este modelo acima", train_save: "Baixar modelo", train_steps: "Passos", train_size: "Tamanho",
+    size_tiny: "Mínimo (rápido)", size_small: "Pequeno",
+    cli_title: "Rode no seu computador", cli_text: "Instale a Velo, baixe este repositório e treine ou gere texto pelo terminal:",
+    footer: "Feito com Velo por Prof. Iago Lira.",
+    loading_model: "Carregando o modelo...", ready: "Pronto.", writing: "Escrevendo...", done: "<n> tokens em <s> s (<r> tokens por segundo).",
+    copied: "Copiado.", load_error: "Não foi possível carregar o modelo: <e>",
+    st_params: "Parâmetros", st_layers: "Camadas", st_heads: "Cabeças de atenção", st_dim: "Largura", st_context: "Contexto (tokens)", st_vocab: "Vocabulário", st_tok: "Tokenizador", st_steps: "Passos de treino", st_loss: "Perda na validação", st_time: "Tempo de treino",
+    tok_char: "letras", tok_bpe: "pedaços de palavra (BPE)",
+    tr_short: "O texto é curto demais. Cole pelo menos <n> caracteres.", tr_step: "Passo <i> de <n>, perda <l>, <ms> ms por passo", tr_done: "Pronto: perda <l> depois de <n> passos em <s> s.", tr_stopped: "Parado no passo <i>.",
+    tr_sample: "Exemplo do seu modelo:", tr_using: "Agora o seu modelo está na caixa acima."
+  },
+  es: {
+    loading: "Compilando el programa en Velo...",
+    tagline: "Una IA generativa escrita solo en Velo",
+    source: "Código",
+    hero_title: "Un GPT pequeño, desde cero, en Velo",
+    hero_text: "Cada parte de este modelo es código Velo: las matrices, los gradientes automáticos, las capas del transformer, el tokenizador, el optimizador y el muestreador. Esta página compila ese código en tu navegador y lo ejecuta aquí, sin servidor.",
+    chip1: "Tensores y autograd", chip2: "Atención con varias cabezas", chip3: "Tokenizadores por letra y BPE", chip4: "Caché de claves y valores", chip5: "Entrenamiento con AdamW",
+    write_title: "Escribe con el modelo", generate: "Generar", stop: "Detener", copy: "Copiar", clear: "Limpiar",
+    settings: "Ajustes", model: "Modelo", model_char: "Shakespeare, un token por letra", model_bpe: "Shakespeare, trozos de palabra (BPE)",
+    length: "Longitud (tokens)", temperature: "Temperatura", topp: "Top-p", topk: "Top-k (0 = todos)",
+    about_model: "Sobre este modelo",
+    train_title: "Entrena un modelo pequeño con tu texto",
+    train_text: "Pega cualquier texto (un poema, una letra que escribiste, tus notas) y entrena un modelo pequeño aquí mismo. El bucle de entrenamiento, los gradientes y el optimizador son el mismo código Velo usado para entrenar los modelos de arriba.",
+    train_start: "Entrenar", train_use: "Usar este modelo arriba", train_save: "Descargar modelo", train_steps: "Pasos", train_size: "Tamaño",
+    size_tiny: "Mínimo (rápido)", size_small: "Pequeño",
+    cli_title: "Ejecútalo en tu computadora", cli_text: "Instala Velo, descarga este repositorio y entrena o genera texto desde la terminal:",
+    footer: "Hecho con Velo por Prof. Iago Lira.",
+    loading_model: "Cargando el modelo...", ready: "Listo.", writing: "Escribiendo...", done: "<n> tokens en <s> s (<r> tokens por segundo).",
+    copied: "Copiado.", load_error: "No se pudo cargar el modelo: <e>",
+    st_params: "Parámetros", st_layers: "Capas", st_heads: "Cabezas de atención", st_dim: "Ancho", st_context: "Contexto (tokens)", st_vocab: "Vocabulario", st_tok: "Tokenizador", st_steps: "Pasos de entrenamiento", st_loss: "Pérdida de validación", st_time: "Tiempo de entrenamiento",
+    tok_char: "letras", tok_bpe: "trozos de palabra (BPE)",
+    tr_short: "El texto es demasiado corto. Pega al menos <n> caracteres.", tr_step: "Paso <i> de <n>, pérdida <l>, <ms> ms por paso", tr_done: "Listo: pérdida <l> después de <n> pasos en <s> s.", tr_stopped: "Detenido en el paso <i>.",
+    tr_sample: "Ejemplo de tu modelo:", tr_using: "Ahora tu modelo está en la caja de arriba."
+  }
+}
+
+var page = {lang: "en", model: nil, tok: nil, info: {}, gen: nil, running: nil, own: nil}
+
+# fills {name} parts of a text
+fn tr(key: str, values = {}) -> str {
+  var s = TEXTS[page.lang][key] ?? TEXTS.en[key] ?? key
+  for k, v in values { s = s.replace_all("<" + k + ">", str(v)) }
+  return s
+}
+
+fn apply_lang() {
+  for node in dom.all("[data-i18n]") {
+    let key = node.getAttribute("data-i18n")
+    let t = TEXTS[page.lang][key]
+    if not isnil(t) { node.textContent = t }
+  }
+  document.documentElement.lang = page.lang
+  show_stats()
+}
+
+fn pick_lang() -> str {
+  let q = URLSearchParams(window.location.search).get("lang")
+  if not isnil(q) and q in TEXTS { return q }
+  let saved = localStorage.getItem("velogpt.lang")
+  if not isnil(saved) and saved in TEXTS { return saved }
+  return "en"
+}
+
+# ---------------------------------------------------------------------------
+# Model information
+# ---------------------------------------------------------------------------
+fn stat_row(label: str, value) = "<div class='stat'><span>" + label + "</span><span>" + str(value) + "</span></div>"
+
+fn show_stats() {
+  if isnil(page.model) { return }
+  let c = page.model.cfg
+  var rows = [
+    stat_row(tr("st_params"), page.model.count()),
+    stat_row(tr("st_layers"), c.layers),
+    stat_row(tr("st_heads"), c.heads),
+    stat_row(tr("st_dim"), c.dim),
+    stat_row(tr("st_context"), c.context),
+    stat_row(tr("st_vocab"), c.vocab),
+    stat_row(tr("st_tok"), if page.tok.kind == "bpe" { tr("tok_bpe") } else { tr("tok_char") })
+  ]
+  if not isnil(page.info.steps) { rows.push(stat_row(tr("st_steps"), page.info.steps)) }
+  if not isnil(page.info.val_loss) { rows.push(stat_row(tr("st_loss"), page.info.val_loss)) }
+  if not isnil(page.info.seconds) { rows.push(stat_row(tr("st_time"), "{page.info.seconds / 60.0:.0f} min")) }
+  dom.html("#stats", join(rows, ""))
+}
+
+fn use_model(model, tok, info) {
+  page.model = model
+  page.tok = tok
+  page.info = info
+  page.gen = Generator(model, tok, floor(performance.now()) % 100000)
+  show_stats()
+}
+
+async fn load_model(path: str) {
+  stop_writing()
+  dom.text("#status", tr("loading_model"))
+  dom.attr("#go", "disabled", "")
+  try {
+    let m = await fetch_json(path)
+    let loaded = model_from_map(m)
+    use_model(loaded.model, loaded.tokenizer, loaded.info)
+    dom.text("#status", tr("ready"))
+  } catch e {
+    dom.text("#status", tr("load_error").replace_all("<e>", str(e.message)))
+  }
+  dom.get("#go").removeAttribute("disabled")
+}
+
+# ---------------------------------------------------------------------------
+# Writing text, a few tokens per animation frame so the page stays responsive
+# ---------------------------------------------------------------------------
+fn num_of(sel: str) -> float = float(dom.value(sel))
+
+fn stop_writing() {
+  if not isnil(page.running) {
+    page.running.stop()
+    page.running = nil
+  }
+  dom.get("#go").removeAttribute("disabled")
+  dom.attr("#stop", "disabled", "")
+}
+
+fn start_writing() {
+  if isnil(page.gen) { return }
+  stop_writing()
+  let prompt = dom.value("#prompt")
+  let total = int(num_of("#tokens"))
+  let temp = num_of("#temp")
+  let top_p = num_of("#topp")
+  let top_k = int(num_of("#topk"))
+  let out = dom.get("#out")
+  out.textContent = ""
+  dom.add(out, dom.create("b", {}, prompt))
+  let gen = page.gen
+  var logits = gen.start(prompt)
+  var written = 0
+  let t0 = performance.now()
+  dom.attr("#go", "disabled", "")
+  dom.get("#stop").removeAttribute("disabled")
+  dom.text("#status", tr("writing"))
+  page.running = dom.frame(fn(dt) {
+    let frame_start = performance.now()
+    var chunk = []
+    while written < total and performance.now() - frame_start < 14 {
+      let id = gen.sample(logits, temp, top_k, top_p)
+      chunk.push(gen.tok.piece(id))
+      logits = gen.feed(id)
+      written += 1
+    }
+    if len(chunk) > 0 {
+      dom.add(out, join(chunk, ""))
+      out.scrollTop = out.scrollHeight
+    }
+    if written >= total {
+      let secs = (performance.now() - t0) / 1000.0
+      stop_writing()
+      dom.text("#status", tr("done").replace_all("<n>", str(total)).replace_all("<s>", "{secs:.2f}").replace_all("<r>", "{total / max(secs, 0.001):.0f}"))
+    }
+  })
+}
+
+# ---------------------------------------------------------------------------
+# Training in the browser
+# ---------------------------------------------------------------------------
+let SAMPLE_TEXT = "Shall I compare thee to a summer's day?\nThou art more lovely and more temperate:\nRough winds do shake the darling buds of May,\nAnd summer's lease hath all too short a date;\nSometime too hot the eye of heaven shines,\nAnd often is his gold complexion dimm'd;\nAnd every fair from fair sometime declines,\nBy chance or nature's changing course untrimm'd;\nBut thy eternal summer shall not fade,\nNor lose possession of that fair thou ow'st;\nNor shall death brag thou wander'st in his shade,\nWhen in eternal lines to time thou grow'st:\nSo long as men can breathe or eyes can see,\nSo long lives this, and this gives life to thee.\n"
+
+var training = {job: nil, model: nil, tok: nil, losses: [], step: 0, steps: 0, start: 0.0}
+
+fn draw_chart() {
+  let cv = dom.get("#chart")
+  let g = cv.getContext("2d")
+  let w = cv.width
+  let h = cv.height
+  g.clearRect(0, 0, w, h)
+  let ls = training.losses
+  if len(ls) < 2 { return }
+  let hi = max(ls)
+  let lo = min(ls)
+  let span = max(hi - lo, 0.0001)
+  g.strokeStyle = "#2b3157"
+  g.lineWidth = 1
+  for k in 1..4 {
+    g.beginPath()
+    g.moveTo(0, h * k / 4)
+    g.lineTo(w, h * k / 4)
+    g.stroke()
+  }
+  g.strokeStyle = "#8b7cff"
+  g.lineWidth = 2
+  g.beginPath()
+  for i in 0..len(ls) {
+    let x = 8 + (w - 16) * i / (len(ls) - 1)
+    let y = 10 + (h - 20) * (hi - ls[i]) / span
+    if i == 0 { g.moveTo(x, y) } else { g.lineTo(x, y) }
+  }
+  g.stroke()
+  g.fillStyle = "#9aa0c3"
+  g.font = "12px JetBrains Mono, monospace"
+  g.fillText("{hi:.2f}", 10, 16)
+  g.fillText("{lo:.2f}", 10, h - 8)
+}
+
+fn stop_training(message: str) {
+  if not isnil(training.job) {
+    training.job.stop()
+    training.job = nil
+  }
+  dom.get("#train_go").removeAttribute("disabled")
+  dom.attr("#train_stop", "disabled", "")
+  if message != "" { dom.text("#train_status", message) }
+}
+
+fn start_training() {
+  stop_training("")
+  let text = dom.value("#train_text")
+  let small = dom.value("#train_size") == "small"
+  let context = if small { 48 } else { 32 }
+  if len(text) < context * 4 {
+    dom.text("#train_status", tr("tr_short").replace_all("<n>", str(context * 4)))
+    return
+  }
+  let tok = char_tokenizer(text)
+  let ids = tok.encode(text)
+  let cfg = if small { Config(tok.size(), context, 48, 2, 4) } else { Config(tok.size(), context, 32, 1, 4) }
+  let model = GPT(cfg, 7)
+  let opt = AdamW(model, 0.006)
+  let rng = Rng(11)
+  let batch = 8
+  let steps = max(10, int(dom.value("#train_steps")))
+  training.model = model
+  training.tok = tok
+  training.losses = []
+  training.step = 0
+  training.steps = steps
+  training.start = performance.now()
+  dom.attr("#train_go", "disabled", "")
+  dom.get("#train_stop").removeAttribute("disabled")
+  dom.text("#train_out", "")
+  let limit = len(ids) - context - 1
+  var smooth = 0.0
+  training.job = dom.frame(fn(dt) {
+    let frame_start = performance.now()
+    while training.step < steps and performance.now() - frame_start < 30 {
+      var x = []
+      var y = []
+      for _ in 0..batch {
+        let s = rng.below(limit)
+        for j in 0..context {
+          x.push(ids[s + j])
+          y.push(ids[s + j + 1])
+        }
+      }
+      model.zero_grad()
+      let loss = model.loss(x, y, batch, context)
+      backward(loss)
+      opt.clip(1.0)
+      opt.step(lr_at(training.step, steps, 0.006, 30))
+      let l = loss.item()
+      smooth = if training.step == 0 { l } else { 0.95 * smooth + 0.05 * l }
+      training.step += 1
+      if training.step % 5 == 0 { training.losses.push(smooth) }
+    }
+    let ms = (performance.now() - training.start) / max(1, training.step)
+    dom.text("#train_status", tr("tr_step").replace_all("<i>", str(training.step)).replace_all("<n>", str(steps)).replace_all("<l>", "{smooth:.3f}").replace_all("<ms>", "{ms:.0f}"))
+    draw_chart()
+    if training.step >= steps {
+      let secs = (performance.now() - training.start) / 1000.0
+      stop_training(tr("tr_done").replace_all("<l>", "{smooth:.3f}").replace_all("<n>", str(steps)).replace_all("<s>", "{secs:.1f}"))
+      let g = Generator(model, tok, 5)
+      let first = text[:12]
+      dom.text("#train_out", tr("tr_sample") + "\n" + first + g.generate(first, 240, 0.7, 0, 0.95))
+      dom.get("#train_use").removeAttribute("disabled")
+      dom.get("#train_save").removeAttribute("disabled")
+    }
+  })
+}
+
+fn save_trained() {
+  if isnil(training.model) { return }
+  let m = model_to_map(training.model, training.tok, {steps: training.step, trained_in: "browser"})
+  let blob = Blob([JSON.stringify(m)], {type: "application/json"})
+  let a = dom.create("a", {href: URL.createObjectURL(blob), download: "velogpt-model.json"})
+  dom.mount(a)
+  a.click()
+  dom.remove(a)
+}
+
+# ---------------------------------------------------------------------------
+# Start
+# ---------------------------------------------------------------------------
+page.lang = pick_lang()
+dom.value("#lang", page.lang)
+apply_lang()
+dom.value("#train_text", SAMPLE_TEXT)
+
+dom.on("#lang", "change", fn(e) {
+  page.lang = dom.value("#lang")
+  localStorage.setItem("velogpt.lang", page.lang)
+  apply_lang()
+})
+for pair in [["#tokens", "#tokens_v", 0], ["#temp", "#temp_v", 2], ["#topp", "#topp_v", 2], ["#topk", "#topk_v", 0]] {
+  let input_sel = pair[0]
+  let out_sel = pair[1]
+  let digits = pair[2]
+  dom.on(input_sel, "input", fn(e) {
+    let v = num_of(input_sel)
+    dom.text(out_sel, if digits == 0 { str(int(v)) } else { "{v:.2f}" })
+  })
+}
+dom.on("#go", "click", fn(e) { start_writing() })
+dom.on("#stop", "click", fn(e) {
+  stop_writing()
+  dom.text("#status", "")
+})
+dom.on("#clear", "click", fn(e) {
+  dom.text("#out", "")
+  dom.text("#status", "")
+})
+dom.on("#copy", "click", fn(e) {
+  navigator.clipboard.writeText(dom.text("#out"))
+  dom.text("#status", tr("copied"))
+})
+dom.on("#prompt", "keydown", fn(e) {
+  if e.key == "Enter" and (e.ctrlKey or e.metaKey) { start_writing() }
+})
+dom.on("#model", "change", fn(e) { load_model(dom.value("#model")) })
+dom.on("#train_go", "click", fn(e) { start_training() })
+dom.on("#train_stop", "click", fn(e) { stop_training(tr("tr_stopped").replace_all("<i>", str(training.step))) })
+dom.on("#train_save", "click", fn(e) { save_trained() })
+dom.on("#train_use", "click", fn(e) {
+  if isnil(training.model) { return }
+  use_model(training.model, training.tok, {steps: training.step})
+  dom.value("#prompt", dom.value("#train_text")[:12])
+  dom.text("#status", tr("tr_using"))
+  window.scrollTo({top: 0, behavior: "smooth"})
+})
+
+dom.remove("#velo-loading")
+load_model(dom.value("#model"))

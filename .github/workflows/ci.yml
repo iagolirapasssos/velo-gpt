@@ -1,0 +1,58 @@
+name: Tests and website
+# Runs the VeloGPT tests with the latest Velo compiler, trains a tiny model,
+# builds the web page and publishes it to GitHub Pages (on pushes to main).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Get the Velo compiler
+        run: |
+          git clone --depth 1 https://github.com/iagolirapasssos/velo-lang "$RUNNER_TEMP/velo-lang"
+          cd "$RUNNER_TEMP/velo-lang" && npm ci && npm run bundle
+          echo "VELO=node $RUNNER_TEMP/velo-lang/src/cli/velo.js" >> "$GITHUB_ENV"
+          node src/cli/velo.js version
+      - name: Tests (gradients, cache, tokenizers, learning, saving)
+        run: $VELO run velogpt.velo test
+      - name: Train a tiny model
+        run: $VELO run --release velogpt.velo train --limit 80000 --steps 40 --batch 8 --context 32 --dim 32 --layers 1 --eval-every 20 --sample-every 0 --out "$RUNNER_TEMP/tiny.json"
+      - name: Train a tiny BPE model
+        run: $VELO run --release velogpt.velo train --tokenizer bpe --merges 32 --limit 40000 --steps 20 --batch 4 --context 32 --dim 32 --layers 1 --eval-every 20 --sample-every 0 --out "$RUNNER_TEMP/tiny-bpe.json"
+      - name: Generate with the shipped models
+        run: |
+          $VELO run --release velogpt.velo generate --model models/shakespeare-char.json --prompt "ROMEO:" --tokens 200 --seed 1
+          $VELO run --release velogpt.velo generate --model models/shakespeare-bpe.json --prompt "JULIET:" --tokens 100 --seed 1
+          $VELO run velogpt.velo info --model models/shakespeare-char.json
+      - name: Build the web page
+        run: |
+          $VELO run tools/build-web.velo --velojs "$RUNNER_TEMP/velo-lang/web/assets/velo.js" --out site
+          $VELO build site/velogpt-web.velo --web -o "$RUNNER_TEMP/web-check"
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

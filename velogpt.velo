@@ -1,0 +1,1578 @@
+# VeloGPT: a small generative language model written only in Velo.
+#
+# Everything a GPT needs lives in this file:
+#   - a random number generator
+#   - matrices with automatic gradients (a "tape" of backward steps)
+#   - the layers of a decoder-only transformer
+#   - the AdamW optimizer
+#   - character and byte-pair (BPE) tokenizers
+#   - text generation with a key/value cache, temperature, top-k and top-p
+#
+# The model uses only the standard module `math` (exp, sqrt, tanh, log, cos).
+# No JavaScript, Python or C++ code is called by this file. The commands at the
+# end (train, generate, chat, test, info) also use fs, json and time to read and
+# write files.
+#
+# Run `velo run velogpt.velo help` to see the commands.
+
+use math
+
+let VERSION = "1.0.0"
+let FORMAT = "velogpt-1"
+
+# ---------------------------------------------------------------------------
+# Random numbers (xorshift32), so training is the same on every computer
+# ---------------------------------------------------------------------------
+
+class Rng {
+  s: int = 2463534242
+  fn init(seed: int) {
+    self.s = (seed | 0) ^ 1831565813
+    if self.s == 0 { self.s = 2463534242 }
+    for _ in 0..8 { self.next_u32() }
+  }
+  fn next_u32() -> int {
+    var x: int = self.s
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 17) & 32767)
+    x = x ^ (x << 5)
+    self.s = x | 0
+    return self.s & 2147483647
+  }
+  # a float in [0, 1)
+  fn float() -> float = self.next_u32() / 2147483648.0
+  # a whole number in [0, n)
+  fn below(n: int) -> int = floor(self.float() * n)
+  # normal distribution (Box-Muller)
+  fn gauss(mean: float = 0.0, std: float = 1.0) -> float {
+    let u = 1.0 - self.float()
+    let v = self.float()
+    return mean + std * math.sqrt(-2.0 * math.log(u)) * math.cos(2.0 * pi * v)
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Tensors (2D matrices stored as flat lists) and the gradient tape
+# ---------------------------------------------------------------------------
+
+class Tensor {
+  data: list = []
+  grad: list = []
+  rows: int = 0
+  cols: int = 0
+  needs: bool = false
+  fn size() -> int = self.rows * self.cols
+  fn item() -> float = self.data[0]
+}
+
+let STATE = {record: true}
+let TAPE = []
+
+fn zeros_list(n: int) -> list = [0.0 for _ in 0..n]
+
+# A new result tensor. It keeps a gradient only while gradients are recorded.
+fn result(rows: int, cols: int, needs: bool) -> Tensor {
+  let keep = needs and STATE.record
+  let g = if keep { zeros_list(rows * cols) } else { [] }
+  return Tensor(zeros_list(rows * cols), g, rows, cols, keep)
+}
+
+# A learnable matrix filled with normal random numbers.
+fn param(rows: int, cols: int, std: float, rng: Rng) -> Tensor {
+  let n = rows * cols
+  var d = zeros_list(n)
+  for i in 0..n { d[i] = rng.gauss(0.0, std) }
+  return Tensor(d, zeros_list(n), rows, cols, true)
+}
+
+# A learnable matrix filled with one value (1.0 for layer norm gains, 0.0 for biases).
+fn param_fill(rows: int, cols: int, value: float) -> Tensor {
+  let n = rows * cols
+  return Tensor([value for _ in 0..n], zeros_list(n), rows, cols, true)
+}
+
+# Run `f` without recording gradients (faster, less memory).
+fn no_grad(f) {
+  let before = STATE.record
+  STATE.record = false
+  let r = f()
+  STATE.record = before
+  return r
+}
+
+# Back-propagate from a 1x1 loss through every recorded step.
+fn backward(loss: Tensor) {
+  loss.grad[0] = 1.0
+  var i = len(TAPE) - 1
+  while i >= 0 {
+    let step = TAPE[i]
+    step()
+    i -= 1
+  }
+  TAPE.clear()
+}
+
+fn clear_tape() { TAPE.clear() }
+
+fn record(step) { TAPE.push(step) }
+
+# ---------------------------------------------------------------------------
+# Matrix kernels (the hot loops). Local names with a known number type let
+# the compiler emit plain arithmetic.
+# ---------------------------------------------------------------------------
+
+# c[n,m] += a[n,k] @ b[k,m]
+fn k_matmul(a: list, b: list, c: list, n: int, k: int, m: int) {
+  for i in 0..n {
+    let ao = i * k
+    let co = i * m
+    for p in 0..k {
+      let ia = ao + p
+      let av: float = a[ia]
+      let bo = p * m
+      for j in 0..m {
+        let ic = co + j
+        let ib = bo + j
+        let cv: float = c[ic]
+        let bv: float = b[ib]
+        c[ic] = cv + av * bv
+      }
+    }
+  }
+}
+
+# dx[n,k] += dy[n,m] @ w[k,m]^T
+fn k_matmul_bt(dy: list, w: list, dx: list, n: int, m: int, k: int) {
+  for i in 0..n {
+    let yo = i * m
+    let xo = i * k
+    for p in 0..k {
+      let wo = p * m
+      var s: float = 0.0
+      for j in 0..m {
+        let iy = yo + j
+        let iw = wo + j
+        let yv: float = dy[iy]
+        let wv: float = w[iw]
+        s += yv * wv
+      }
+      let ix = xo + p
+      let xv: float = dx[ix]
+      dx[ix] = xv + s
+    }
+  }
+}
+
+# dw[k,m] += x[n,k]^T @ dy[n,m]
+fn k_matmul_at(x: list, dy: list, dw: list, n: int, k: int, m: int) {
+  for i in 0..n {
+    let xo = i * k
+    let yo = i * m
+    for p in 0..k {
+      let ix = xo + p
+      let xv: float = x[ix]
+      let wo = p * m
+      for j in 0..m {
+        let iw = wo + j
+        let iy = yo + j
+        let wv: float = dw[iw]
+        let yv: float = dy[iy]
+        dw[iw] = wv + xv * yv
+      }
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Operations with gradients
+# ---------------------------------------------------------------------------
+
+# y = x @ w + b   (x: [n,k], w: [k,m], b: [1,m])
+fn linear(x: Tensor, w: Tensor, b: Tensor) -> Tensor {
+  let n = x.rows
+  let k = x.cols
+  let m = w.cols
+  let y = result(n, m, x.needs or w.needs or b.needs)
+  let yd = y.data
+  let bd = b.data
+  for i in 0..n {
+    let o = i * m
+    for j in 0..m {
+      let bv: float = bd[j]
+      let io = o + j
+      yd[io] = bv
+    }
+  }
+  k_matmul(x.data, w.data, yd, n, k, m)
+  if y.needs {
+    record(fn() {
+      let g = y.grad
+      if x.needs { k_matmul_bt(g, w.data, x.grad, n, m, k) }
+      if w.needs { k_matmul_at(x.data, g, w.grad, n, k, m) }
+      if b.needs {
+        let bg = b.grad
+        for i in 0..n {
+          let o = i * m
+          for j in 0..m {
+            let io = o + j
+            let gv: float = g[io]
+            let cur: float = bg[j]
+            bg[j] = cur + gv
+          }
+        }
+      }
+    })
+  }
+  return y
+}
+
+# y = a + b (same shape), used for the residual connections
+fn add(a: Tensor, b: Tensor) -> Tensor {
+  let n = a.rows * a.cols
+  let y = result(a.rows, a.cols, a.needs or b.needs)
+  let ad = a.data
+  let bd = b.data
+  let yd = y.data
+  for i in 0..n {
+    let av: float = ad[i]
+    let bv: float = bd[i]
+    yd[i] = av + bv
+  }
+  if y.needs {
+    record(fn() {
+      let g = y.grad
+      if a.needs {
+        let ag = a.grad
+        for i in 0..n {
+          let gv: float = g[i]
+          let cur: float = ag[i]
+          ag[i] = cur + gv
+        }
+      }
+      if b.needs {
+        let bg = b.grad
+        for i in 0..n {
+          let gv: float = g[i]
+          let cur: float = bg[i]
+          bg[i] = cur + gv
+        }
+      }
+    })
+  }
+  return y
+}
+
+let GELU_C = 0.7978845608028654   # sqrt(2 / pi)
+
+# GELU activation (tanh form, as in GPT-2)
+fn gelu(x: Tensor) -> Tensor {
+  let n = x.rows * x.cols
+  let y = result(x.rows, x.cols, x.needs)
+  let xd = x.data
+  let yd = y.data
+  for i in 0..n {
+    let v: float = xd[i]
+    let th: float = math.tanh(GELU_C * (v + 0.044715 * v * v * v))
+    yd[i] = 0.5 * v * (1.0 + th)
+  }
+  if y.needs {
+    record(fn() {
+      let g = y.grad
+      let xg = x.grad
+      for i in 0..n {
+        let v: float = xd[i]
+        let u = GELU_C * (v + 0.044715 * v * v * v)
+        let th: float = math.tanh(u)
+        let du = GELU_C * (1.0 + 3.0 * 0.044715 * v * v)
+        let d = 0.5 * (1.0 + th) + 0.5 * v * (1.0 - th * th) * du
+        let gv: float = g[i]
+        let cur: float = xg[i]
+        xg[i] = cur + gv * d
+      }
+    })
+  }
+  return y
+}
+
+# Layer normalization of every row, with gain g [1,c] and bias b [1,c]
+fn layer_norm(x: Tensor, gain: Tensor, bias: Tensor) -> Tensor {
+  let n = x.rows
+  let c = x.cols
+  let y = result(n, c, x.needs or gain.needs or bias.needs)
+  let xd = x.data
+  let yd = y.data
+  let gd = gain.data
+  let bd = bias.data
+  var xhat = zeros_list(n * c)
+  var rstd = zeros_list(n)
+  for r in 0..n {
+    let o = r * c
+    var mean: float = 0.0
+    for j in 0..c {
+      let i = o + j
+      let v: float = xd[i]
+      mean += v
+    }
+    mean = mean / c
+    var vr: float = 0.0
+    for j in 0..c {
+      let i = o + j
+      let v: float = xd[i]
+      let dv = v - mean
+      vr += dv * dv
+    }
+    let rs: float = 1.0 / math.sqrt(vr / c + 0.00001)
+    rstd[r] = rs
+    for j in 0..c {
+      let i = o + j
+      let v: float = xd[i]
+      let h = (v - mean) * rs
+      xhat[i] = h
+      let gv: float = gd[j]
+      let bv: float = bd[j]
+      yd[i] = h * gv + bv
+    }
+  }
+  if y.needs {
+    record(fn() {
+      let g = y.grad
+      for r in 0..n {
+        let o = r * c
+        let rs: float = rstd[r]
+        var m1: float = 0.0
+        var m2: float = 0.0
+        for j in 0..c {
+          let i = o + j
+          let gv: float = g[i]
+          let gn: float = gd[j]
+          let h: float = xhat[i]
+          let dh = gv * gn
+          m1 += dh
+          m2 += dh * h
+          if gain.needs {
+            let cur: float = gain.grad[j]
+            gain.grad[j] = cur + gv * h
+          }
+          if bias.needs {
+            let cur: float = bias.grad[j]
+            bias.grad[j] = cur + gv
+          }
+        }
+        m1 = m1 / c
+        m2 = m2 / c
+        if x.needs {
+          let xg = x.grad
+          for j in 0..c {
+            let i = o + j
+            let gv: float = g[i]
+            let gn: float = gd[j]
+            let h: float = xhat[i]
+            let cur: float = xg[i]
+            xg[i] = cur + rs * (gv * gn - m1 - h * m2)
+          }
+        }
+      }
+    })
+  }
+  return y
+}
+
+# Token embedding plus position embedding.
+# ids has batch * steps numbers; row r gets position r % steps.
+fn embed(tok: Tensor, pos: Tensor, ids: list, steps: int) -> Tensor {
+  let n = len(ids)
+  let c = tok.cols
+  let y = result(n, c, tok.needs or pos.needs)
+  let yd = y.data
+  let td = tok.data
+  let pd = pos.data
+  for r in 0..n {
+    let id: int = ids[r]
+    let to = id * c
+    let po = (r % steps) * c
+    let o = r * c
+    for j in 0..c {
+      let a = to + j
+      let b = po + j
+      let i = o + j
+      let tv: float = td[a]
+      let pv: float = pd[b]
+      yd[i] = tv + pv
+    }
+  }
+  if y.needs {
+    record(fn() {
+      let g = y.grad
+      let tg = tok.grad
+      let pg = pos.grad
+      for r in 0..n {
+        let id: int = ids[r]
+        let to = id * c
+        let po = (r % steps) * c
+        let o = r * c
+        for j in 0..c {
+          let i = o + j
+          let gv: float = g[i]
+          let a = to + j
+          let b = po + j
+          if tok.needs {
+            let cur: float = tg[a]
+            tg[a] = cur + gv
+          }
+          if pos.needs {
+            let cur: float = pg[b]
+            pg[b] = cur + gv
+          }
+        }
+      }
+    })
+  }
+  return y
+}
+
+# Causal multi-head self-attention.
+# qkv: [batch*steps, 3*c] with queries, keys and values side by side.
+# Every position looks only at itself and the positions before it.
+fn attention(qkv: Tensor, batch: int, steps: int, heads: int) -> Tensor {
+  let c3 = qkv.cols
+  let c = c3 // 3
+  let hs = c // heads
+  let scale: float = 1.0 / math.sqrt(hs)
+  let y = result(batch * steps, c, qkv.needs)
+  let q = qkv.data
+  let yd = y.data
+  var att = zeros_list(batch * heads * steps * steps)
+  for b in 0..batch {
+    for h in 0..heads {
+      for t in 0..steps {
+        let qo = (b * steps + t) * c3 + h * hs
+        let ao = ((b * heads + h) * steps + t) * steps
+        var mx: float = -1.0e30
+        for s in 0..=t {
+          let ko = (b * steps + s) * c3 + c + h * hs
+          var dot: float = 0.0
+          for d in 0..hs {
+            let iq = qo + d
+            let ik = ko + d
+            let qv: float = q[iq]
+            let kv: float = q[ik]
+            dot += qv * kv
+          }
+          dot = dot * scale
+          let ia = ao + s
+          att[ia] = dot
+          if dot > mx { mx = dot }
+        }
+        var total: float = 0.0
+        for s in 0..=t {
+          let ia = ao + s
+          let v: float = att[ia]
+          let e: float = math.exp(v - mx)
+          att[ia] = e
+          total += e
+        }
+        let yo = (b * steps + t) * c + h * hs
+        for s in 0..=t {
+          let ia = ao + s
+          let v: float = att[ia]
+          let p = v / total
+          att[ia] = p
+          let vo = (b * steps + s) * c3 + 2 * c + h * hs
+          for d in 0..hs {
+            let iy = yo + d
+            let iv = vo + d
+            let cur: float = yd[iy]
+            let vv: float = q[iv]
+            yd[iy] = cur + p * vv
+          }
+        }
+      }
+    }
+  }
+  if y.needs {
+    record(fn() {
+      let g = y.grad
+      let qg = qkv.grad
+      var dp = zeros_list(steps)
+      for b in 0..batch {
+        for h in 0..heads {
+          for t in 0..steps {
+            let qo = (b * steps + t) * c3 + h * hs
+            let ao = ((b * heads + h) * steps + t) * steps
+            let yo = (b * steps + t) * c + h * hs
+            var dsum: float = 0.0
+            for s in 0..=t {
+              let ia = ao + s
+              let p: float = att[ia]
+              let vo = (b * steps + s) * c3 + 2 * c + h * hs
+              var acc: float = 0.0
+              for d in 0..hs {
+                let iy = yo + d
+                let iv = vo + d
+                let gv: float = g[iy]
+                let vv: float = q[iv]
+                acc += gv * vv
+                let cur: float = qg[iv]
+                qg[iv] = cur + p * gv
+              }
+              dp[s] = acc
+              dsum += p * acc
+            }
+            for s in 0..=t {
+              let ia = ao + s
+              let p: float = att[ia]
+              let dps: float = dp[s]
+              let ds = p * (dps - dsum) * scale
+              let ko = (b * steps + s) * c3 + c + h * hs
+              for d in 0..hs {
+                let iq = qo + d
+                let ik = ko + d
+                let qv: float = q[iq]
+                let kv: float = q[ik]
+                let cq: float = qg[iq]
+                let ck: float = qg[ik]
+                qg[iq] = cq + ds * kv
+                qg[ik] = ck + ds * qv
+              }
+            }
+          }
+        }
+      }
+    })
+  }
+  return y
+}
+
+# Mean cross-entropy between the rows of logits [n,v] and the target ids.
+# Returns a 1x1 tensor.
+fn cross_entropy(logits: Tensor, targets: list) -> Tensor {
+  let n = logits.rows
+  let v = logits.cols
+  let y = result(1, 1, logits.needs)
+  let ld = logits.data
+  var probs = zeros_list(n * v)
+  var total: float = 0.0
+  for r in 0..n {
+    let o = r * v
+    var mx: float = -1.0e30
+    for j in 0..v {
+      let i = o + j
+      let x: float = ld[i]
+      if x > mx { mx = x }
+    }
+    var s: float = 0.0
+    for j in 0..v {
+      let i = o + j
+      let x: float = ld[i]
+      let e: float = math.exp(x - mx)
+      probs[i] = e
+      s += e
+    }
+    for j in 0..v {
+      let i = o + j
+      let e: float = probs[i]
+      probs[i] = e / s
+    }
+    let t: int = targets[r]
+    let it = o + t
+    let pt: float = probs[it]
+    let lp: float = math.log(pt + 1.0e-12)
+    total -= lp
+  }
+  y.data[0] = total / n
+  if y.needs {
+    record(fn() {
+      let g: float = y.grad[0]
+      let k = g / n
+      let lg = logits.grad
+      for r in 0..n {
+        let o = r * v
+        let t: int = targets[r]
+        for j in 0..v {
+          let i = o + j
+          var p: float = probs[i]
+          if j == t { p = p - 1.0 }
+          let cur: float = lg[i]
+          lg[i] = cur + p * k
+        }
+      }
+    })
+  }
+  return y
+}
+
+# ---------------------------------------------------------------------------
+# The model: a decoder-only transformer (GPT)
+# ---------------------------------------------------------------------------
+
+class Config {
+  vocab: int = 0
+  context: int = 64
+  dim: int = 64
+  layers: int = 2
+  heads: int = 4
+}
+
+fn config_to_map(c: Config) = {vocab: c.vocab, context: c.context, dim: c.dim, layers: c.layers, heads: c.heads}
+fn config_from_map(m) -> Config = Config(m.vocab, m.context, m.dim, m.layers, m.heads)
+
+class GPT {
+  fn init(cfg: Config, seed: int = 1337) {
+    if cfg.dim % cfg.heads != 0 { throw Error("dim ({cfg.dim}) must be a multiple of heads ({cfg.heads})") }
+    self.cfg = cfg
+    self.names = []
+    self.p = {}
+    let rng = Rng(seed)
+    let c = cfg.dim
+    let std = 0.02
+    let deep = 0.02 / math.sqrt(2.0 * cfg.layers)
+    self.add_param("tok", param(cfg.vocab, c, std, rng))
+    self.add_param("pos", param(cfg.context, c, std, rng))
+    for l in 0..cfg.layers {
+      let pre = "h{l}."
+      self.add_param(pre + "ln1.g", param_fill(1, c, 1.0))
+      self.add_param(pre + "ln1.b", param_fill(1, c, 0.0))
+      self.add_param(pre + "attn.w", param(c, 3 * c, std, rng))
+      self.add_param(pre + "attn.b", param_fill(1, 3 * c, 0.0))
+      self.add_param(pre + "proj.w", param(c, c, deep, rng))
+      self.add_param(pre + "proj.b", param_fill(1, c, 0.0))
+      self.add_param(pre + "ln2.g", param_fill(1, c, 1.0))
+      self.add_param(pre + "ln2.b", param_fill(1, c, 0.0))
+      self.add_param(pre + "fc.w", param(c, 4 * c, std, rng))
+      self.add_param(pre + "fc.b", param_fill(1, 4 * c, 0.0))
+      self.add_param(pre + "out.w", param(4 * c, c, deep, rng))
+      self.add_param(pre + "out.b", param_fill(1, c, 0.0))
+    }
+    self.add_param("lnf.g", param_fill(1, c, 1.0))
+    self.add_param("lnf.b", param_fill(1, c, 0.0))
+    self.add_param("head.w", param(c, cfg.vocab, std, rng))
+    self.add_param("head.b", param_fill(1, cfg.vocab, 0.0))
+  }
+
+  fn add_param(name: str, t: Tensor) {
+    self.names.push(name)
+    self.p[name] = t
+  }
+
+  fn get(name: str) -> Tensor = self.p[name]
+
+  fn count() -> int {
+    var n = 0
+    for name in self.names { n += self.p[name].size() }
+    return n
+  }
+
+  # logits [batch*steps, vocab] for a batch of token ids
+  fn forward(ids: list, batch: int, steps: int) -> Tensor {
+    let cfg = self.cfg
+    if steps > cfg.context { throw Error("steps ({steps}) is larger than the context ({cfg.context})") }
+    var x = embed(self.get("tok"), self.get("pos"), ids, steps)
+    for l in 0..cfg.layers {
+      let pre = "h{l}."
+      let h1 = layer_norm(x, self.get(pre + "ln1.g"), self.get(pre + "ln1.b"))
+      let qkv = linear(h1, self.get(pre + "attn.w"), self.get(pre + "attn.b"))
+      let a = attention(qkv, batch, steps, cfg.heads)
+      let ap = linear(a, self.get(pre + "proj.w"), self.get(pre + "proj.b"))
+      x = add(x, ap)
+      let h2 = layer_norm(x, self.get(pre + "ln2.g"), self.get(pre + "ln2.b"))
+      let f = gelu(linear(h2, self.get(pre + "fc.w"), self.get(pre + "fc.b")))
+      let o = linear(f, self.get(pre + "out.w"), self.get(pre + "out.b"))
+      x = add(x, o)
+    }
+    let xf = layer_norm(x, self.get("lnf.g"), self.get("lnf.b"))
+    return linear(xf, self.get("head.w"), self.get("head.b"))
+  }
+
+  fn loss(ids: list, targets: list, batch: int, steps: int) -> Tensor {
+    return cross_entropy(self.forward(ids, batch, steps), targets)
+  }
+
+  fn zero_grad() {
+    for name in self.names {
+      let g = self.p[name].grad
+      let n = len(g)
+      for i in 0..n { g[i] = 0.0 }
+    }
+  }
+
+  # weights as a map of name -> list, rounded to keep files small
+  fn weights_map(digits: int = 6) {
+    var m = {}
+    for name in self.names {
+      let d = self.p[name].data
+      m[name] = [round(v, digits) for v in d]
+    }
+    return m
+  }
+
+  fn load_weights(m) {
+    for name in self.names {
+      let t = self.p[name]
+      let src = m[name]
+      if isnil(src) { throw Error("the model file has no weights named '{name}'") }
+      if len(src) != t.size() { throw Error("'{name}' has {len(src)} numbers, expected {t.size()}") }
+      let n = len(src)
+      let d = t.data
+      for i in 0..n {
+        let v: float = src[i]
+        d[i] = v
+      }
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# AdamW optimizer with gradient clipping
+# ---------------------------------------------------------------------------
+
+class AdamW {
+  fn init(model: GPT, lr: float = 0.003, beta1: float = 0.9, beta2: float = 0.99, decay: float = 0.01) {
+    self.model = model
+    self.lr = lr
+    self.beta1 = beta1
+    self.beta2 = beta2
+    self.decay = decay
+    self.t = 0
+    self.m = {}
+    self.v = {}
+    for name in model.names {
+      let n = model.p[name].size()
+      self.m[name] = zeros_list(n)
+      self.v[name] = zeros_list(n)
+    }
+  }
+
+  # scales all gradients down when their total size is above max_norm; returns the norm
+  fn clip(max_norm: float) -> float {
+    var total: float = 0.0
+    for name in self.model.names {
+      let g = self.model.p[name].grad
+      let n = len(g)
+      for i in 0..n {
+        let gv: float = g[i]
+        total += gv * gv
+      }
+    }
+    let norm: float = math.sqrt(total)
+    if norm > max_norm {
+      let k = max_norm / (norm + 1.0e-6)
+      for name in self.model.names {
+        let g = self.model.p[name].grad
+        let n = len(g)
+        for i in 0..n {
+          let gv: float = g[i]
+          g[i] = gv * k
+        }
+      }
+    }
+    return norm
+  }
+
+  fn step(lr: float) {
+    self.t += 1
+    let b1: float = self.beta1
+    let b2: float = self.beta2
+    let c1: float = 1.0 - b1 ** self.t
+    let c2: float = 1.0 - b2 ** self.t
+    for name in self.model.names {
+      let t = self.model.p[name]
+      let d = t.data
+      let g = t.grad
+      let m = self.m[name]
+      let v = self.v[name]
+      # weight decay only for the big matrices, not for biases, norms or embeddings
+      let wd: float = if name.ends_with(".w") { self.decay } else { 0.0 }
+      let n = len(d)
+      for i in 0..n {
+        let gv: float = g[i]
+        let mv: float = m[i]
+        let vv: float = v[i]
+        let mn = b1 * mv + (1.0 - b1) * gv
+        let vn = b2 * vv + (1.0 - b2) * gv * gv
+        m[i] = mn
+        v[i] = vn
+        let mh = mn / c1
+        let vh = vn / c2
+        let w: float = d[i]
+        d[i] = w - lr * (mh / (math.sqrt(vh) + 1.0e-8) + wd * w)
+      }
+    }
+  }
+}
+
+# learning rate: linear warm-up, then cosine decay to 10%
+fn lr_at(step: int, total: int, base: float, warmup: int) -> float {
+  if step < warmup { return base * (step + 1) / warmup }
+  let progress = (step - warmup) / max(1, total - warmup)
+  return base * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(pi * min(1.0, progress))))
+}
+
+# ---------------------------------------------------------------------------
+# Tokenizers: characters, or characters merged by byte-pair encoding (BPE)
+# ---------------------------------------------------------------------------
+
+class Tokenizer {
+  kind: str = "char"
+  pieces: list = []     # the text of every token id
+  merges: list = []     # [left, right] pairs, in the order they were learned
+  base: int = 0         # how many single-character tokens there are
+  index = {}            # character -> id
+
+  fn size() -> int = len(self.pieces)
+
+  fn build_index() {
+    self.index = {}
+    for i in 0..self.base { self.index[self.pieces[i]] = i }
+  }
+
+  # text -> list of ids. Characters that the tokenizer never saw are skipped.
+  fn encode(text: str) -> list {
+    var ids = []
+    for ch in text.chars() {
+      let id = self.index[ch]
+      if not isnil(id) { ids.push(id) }
+    }
+    var k = 0
+    for pair in self.merges {
+      ids = merge_pair(ids, pair[0], pair[1], self.base + k)
+      k += 1
+    }
+    return ids
+  }
+
+  fn decode(ids: list) -> str = join([self.pieces[i] for i in ids], "")
+  fn piece(id: int) -> str = self.pieces[id]
+
+  fn to_map() = {kind: self.kind, pieces: self.pieces, merges: self.merges, base: self.base}
+}
+
+fn tokenizer_from_map(m) -> Tokenizer {
+  let t = Tokenizer(m.kind, m.pieces, m.merges, m.base, {})
+  t.build_index()
+  return t
+}
+
+# Replace every (a, b) next to each other with `id`.
+fn merge_pair(ids: list, a: int, b: int, id: int) -> list {
+  var out = []
+  let n = len(ids)
+  var i = 0
+  while i < n {
+    let x: int = ids[i]
+    if i + 1 < n and x == a {
+      let j = i + 1
+      let y: int = ids[j]
+      if y == b {
+        out.push(id)
+        i += 2
+        continue
+      }
+    }
+    out.push(x)
+    i += 1
+  }
+  return out
+}
+
+# A tokenizer with one token per different character of the text.
+fn char_tokenizer(text: str) -> Tokenizer {
+  let chars = sorted(list(set(text.chars())))
+  let t = Tokenizer("char", chars, [], len(chars), {})
+  t.build_index()
+  return t
+}
+
+# Byte-pair encoding: start from characters and merge the most common pair
+# of neighbours, `merges` times. Returns the tokenizer and the encoded text.
+fn bpe_tokenizer(text: str, merges: int, report = nil) {
+  let t = char_tokenizer(text)
+  t.kind = "bpe"
+  var ids = t.encode(text)
+  let size: int = t.base + merges
+  var counts = zeros_list(size * size)
+  for k in 0..merges {
+    let v: int = t.base + k
+    for i in 0..len(counts) { counts[i] = 0.0 }
+    let n = len(ids) - 1
+    for i in 0..n {
+      let a: int = ids[i]
+      let j = i + 1
+      let b: int = ids[j]
+      let key = a * size + b
+      let cur: float = counts[key]
+      counts[key] = cur + 1.0
+    }
+    var best = -1
+    var best_count = 1.0
+    for i in 0..len(counts) {
+      let cv: float = counts[i]
+      if cv > best_count { best_count = cv; best = i }
+    }
+    if best < 0 { break }
+    let a: int = best // size
+    let b: int = best % size
+    t.merges.push([a, b])
+    t.pieces.push(t.pieces[a] + t.pieces[b])
+    ids = merge_pair(ids, a, b, v)
+    if not isnil(report) { report(k + 1, merges, t.pieces[v]) }
+  }
+  return {tokenizer: t, ids: ids}
+}
+
+# ---------------------------------------------------------------------------
+# Generation with a key/value cache (one token at a time, no gradients)
+# ---------------------------------------------------------------------------
+
+# out[m] = b[m] + x[k] @ w[k,m]
+fn vec_linear(x: list, w: list, b: list, k: int, m: int) -> list {
+  var out = zeros_list(m)
+  for j in 0..m {
+    let bv: float = b[j]
+    out[j] = bv
+  }
+  for p in 0..k {
+    let xv: float = x[p]
+    let wo = p * m
+    for j in 0..m {
+      let iw = wo + j
+      let wv: float = w[iw]
+      let cur: float = out[j]
+      out[j] = cur + xv * wv
+    }
+  }
+  return out
+}
+
+fn vec_norm(x: list, g: list, b: list, c: int) -> list {
+  var mean: float = 0.0
+  for j in 0..c {
+    let v: float = x[j]
+    mean += v
+  }
+  mean = mean / c
+  var vr: float = 0.0
+  for j in 0..c {
+    let v: float = x[j]
+    vr += (v - mean) * (v - mean)
+  }
+  let rs: float = 1.0 / math.sqrt(vr / c + 0.00001)
+  var out = zeros_list(c)
+  for j in 0..c {
+    let v: float = x[j]
+    let gv: float = g[j]
+    let bv: float = b[j]
+    out[j] = (v - mean) * rs * gv + bv
+  }
+  return out
+}
+
+class Generator {
+  fn init(model: GPT, tokenizer: Tokenizer, seed: int = 42) {
+    self.model = model
+    self.tok = tokenizer
+    self.rng = Rng(seed)
+    self.reset()
+  }
+
+  fn reset() {
+    let cfg = self.model.cfg
+    self.keys = [zeros_list(cfg.context * cfg.dim) for _ in 0..cfg.layers]
+    self.values = [zeros_list(cfg.context * cfg.dim) for _ in 0..cfg.layers]
+    self.pos = 0
+    self.history = []
+  }
+
+  # feed one token; returns the logits for the next token
+  fn feed(id: int) -> list {
+    let model = self.model
+    let cfg = model.cfg
+    if self.pos >= cfg.context {
+      # the window is full: keep the newer half and rebuild the cache
+      let keep = self.history[len(self.history) - cfg.context // 2:]
+      self.reset()
+      for k in keep { self.feed(k) }
+    }
+    self.history.push(id)
+    let c: int = cfg.dim
+    let hs: int = c // cfg.heads
+    let scale: float = 1.0 / math.sqrt(hs)
+    let t: int = self.pos
+    let td = model.get("tok").data
+    let pd = model.get("pos").data
+    var x = zeros_list(c)
+    for j in 0..c {
+      let a = id * c + j
+      let b = t * c + j
+      let tv: float = td[a]
+      let pv: float = pd[b]
+      x[j] = tv + pv
+    }
+    for l in 0..cfg.layers {
+      let pre = "h{l}."
+      let h1 = vec_norm(x, model.get(pre + "ln1.g").data, model.get(pre + "ln1.b").data, c)
+      let qkv = vec_linear(h1, model.get(pre + "attn.w").data, model.get(pre + "attn.b").data, c, 3 * c)
+      let kc = self.keys[l]
+      let vc = self.values[l]
+      for j in 0..c {
+        let ik = c + j
+        let iv = 2 * c + j
+        let io = t * c + j
+        let kv: float = qkv[ik]
+        let vv: float = qkv[iv]
+        kc[io] = kv
+        vc[io] = vv
+      }
+      var a = zeros_list(c)
+      var sc = zeros_list(t + 1)
+      for h in 0..cfg.heads {
+        let ho = h * hs
+        var mx: float = -1.0e30
+        for s in 0..=t {
+          var dot: float = 0.0
+          for d in 0..hs {
+            let iq = ho + d
+            let ik = s * c + ho + d
+            let qv: float = qkv[iq]
+            let kv: float = kc[ik]
+            dot += qv * kv
+          }
+          dot = dot * scale
+          sc[s] = dot
+          if dot > mx { mx = dot }
+        }
+        var total: float = 0.0
+        for s in 0..=t {
+          let v: float = sc[s]
+          let e: float = math.exp(v - mx)
+          sc[s] = e
+          total += e
+        }
+        for s in 0..=t {
+          let e: float = sc[s]
+          let p = e / total
+          for d in 0..hs {
+            let ia = ho + d
+            let iv = s * c + ho + d
+            let cur: float = a[ia]
+            let vv: float = vc[iv]
+            a[ia] = cur + p * vv
+          }
+        }
+      }
+      let ap = vec_linear(a, model.get(pre + "proj.w").data, model.get(pre + "proj.b").data, c, c)
+      for j in 0..c {
+        let xv: float = x[j]
+        let av: float = ap[j]
+        x[j] = xv + av
+      }
+      let h2 = vec_norm(x, model.get(pre + "ln2.g").data, model.get(pre + "ln2.b").data, c)
+      var f = vec_linear(h2, model.get(pre + "fc.w").data, model.get(pre + "fc.b").data, c, 4 * c)
+      for j in 0..4 * c {
+        let v: float = f[j]
+        let th: float = math.tanh(GELU_C * (v + 0.044715 * v * v * v))
+        f[j] = 0.5 * v * (1.0 + th)
+      }
+      let o = vec_linear(f, model.get(pre + "out.w").data, model.get(pre + "out.b").data, 4 * c, c)
+      for j in 0..c {
+        let xv: float = x[j]
+        let ov: float = o[j]
+        x[j] = xv + ov
+      }
+    }
+    let xf = vec_norm(x, model.get("lnf.g").data, model.get("lnf.b").data, c)
+    self.pos += 1
+    return vec_linear(xf, model.get("head.w").data, model.get("head.b").data, c, cfg.vocab)
+  }
+
+  # pick the next id from logits
+  fn sample(logits: list, temperature: float = 0.8, top_k: int = 0, top_p: float = 1.0) -> int {
+    let v = len(logits)
+    if temperature <= 0.0 {
+      var best = 0
+      for i in 0..v {
+        let x: float = logits[i]
+        let bx: float = logits[best]
+        if x > bx { best = i }
+      }
+      return best
+    }
+    var mx: float = -1.0e30
+    for i in 0..v {
+      let x: float = logits[i]
+      if x > mx { mx = x }
+    }
+    var probs = zeros_list(v)
+    var total: float = 0.0
+    for i in 0..v {
+      let x: float = logits[i]
+      let e: float = math.exp((x - mx) / temperature)
+      probs[i] = e
+      total += e
+    }
+    for i in 0..v {
+      let p: float = probs[i]
+      probs[i] = p / total
+    }
+    # order ids from the most to the least likely
+    var order = sorted(list(0..v), key: fn(i) => -probs[i])
+    var keep = v
+    if top_k > 0 and top_k < keep { keep = top_k }
+    if top_p < 1.0 {
+      var acc: float = 0.0
+      for r in 0..keep {
+        let pr: float = probs[order[r]]
+        acc += pr
+        if acc >= top_p {
+          keep = r + 1
+          break
+        }
+      }
+    }
+    var mass: float = 0.0
+    for r in 0..keep {
+      let pr: float = probs[order[r]]
+      mass += pr
+    }
+    var u = self.rng.float() * mass
+    for r in 0..keep {
+      let id = order[r]
+      let pid: float = probs[id]
+      u -= pid
+      if u <= 0.0 { return id }
+    }
+    return order[keep - 1]
+  }
+
+  # Feed the prompt and get ready to continue it. Returns the logits.
+  fn start(prompt: str) -> list {
+    self.reset()
+    var ids = self.tok.encode(prompt)
+    if len(ids) == 0 { ids = [0] }
+    var logits = []
+    for id in ids { logits = self.feed(id) }
+    return logits
+  }
+
+  # Write `count` tokens after the prompt. `on_piece` (optional) receives every new piece of text.
+  fn generate(prompt: str, count: int = 200, temperature: float = 0.8, top_k: int = 0, top_p: float = 1.0, on_piece = nil) -> str {
+    var logits = self.start(prompt)
+    var out = []
+    for _ in 0..count {
+      let id = self.sample(logits, temperature, top_k, top_p)
+      let piece = self.tok.piece(id)
+      out.push(piece)
+      if not isnil(on_piece) { on_piece(piece) }
+      logits = self.feed(id)
+    }
+    return join(out, "")
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Saving and loading (as maps, so the same code works in the terminal and on the web)
+# ---------------------------------------------------------------------------
+
+fn model_to_map(model: GPT, tok: Tokenizer, info = {}) {
+  return {
+    format: FORMAT,
+    version: VERSION,
+    config: config_to_map(model.cfg),
+    tokenizer: tok.to_map(),
+    info: info,
+    weights: model.weights_map()
+  }
+}
+
+fn model_from_map(m) {
+  if m.format != FORMAT { throw Error("this is not a VeloGPT model file (format {m.format})") }
+  let cfg = config_from_map(m.config)
+  let model = GPT(cfg)
+  model.load_weights(m.weights)
+  let tok = tokenizer_from_map(m.tokenizer)
+  return {model: model, tokenizer: tok, info: m.info ?? {}}
+}
+
+# ===========================================================================
+# COMMANDS (terminal only). The web page uses everything above this line.
+# ===========================================================================
+#
+#   velo run --release velogpt.velo train    [options]   learn from a text file
+#   velo run --release velogpt.velo generate [options]   write text with a model
+#   velo run --release velogpt.velo chat     [options]   write text, prompt after prompt
+#   velo run velogpt.velo test                           check gradients and generation
+#   velo run velogpt.velo info --model FILE              describe a model file
+#
+# Only the commands read files and measure time (with the standard modules
+# fs, json and time). The model itself above uses nothing but `math`.
+
+use fs
+use json
+use time
+
+let USAGE = """VeloGPT {VERSION} - a generative AI written only in Velo
+
+Usage:
+  velo run --release velogpt.velo train [options]
+      --data FILE         text to learn from (default data/shakespeare.txt)
+      --out FILE          where to save the model (default models/model.json)
+      --steps N           training steps (default 2000)
+      --batch N           sequences per step (default 16)
+      --context N         tokens the model sees at once (default 64)
+      --dim N             width of the model (default 64)
+      --layers N          transformer blocks (default 2)
+      --heads N           attention heads (default 4)
+      --lr X              learning rate (default 0.003)
+      --warmup N          warm-up steps (default 100)
+      --tokenizer K       char or bpe (default char)
+      --merges N          byte-pair merges with --tokenizer bpe (default 256)
+      --eval-every N      measure the validation loss every N steps (default 100)
+      --sample-every N    print a sample every N steps, 0 for never (default 500)
+      --seed N            random seed (default 1337)
+      --resume FILE       continue training a saved model
+      --limit N           use only the first N characters of the text
+
+  velo run --release velogpt.velo generate [options]
+      --model FILE        model file (default models/shakespeare-char.json)
+      --prompt TEXT       text to continue (default a new line)
+      --tokens N          how many tokens to write (default 300)
+      --temperature X     0 always picks the most likely token (default 0.8)
+      --top-k N           choose only among the N most likely tokens (default 0 = all)
+      --top-p X           choose only among the likeliest tokens that add up to X (default 0.95)
+      --seed N            random seed (default: different every run)
+
+  velo run --release velogpt.velo chat [same options as generate]
+  velo run velogpt.velo test
+  velo run velogpt.velo info --model FILE
+"""
+
+fn parse_opts(args: list, defaults) {
+  var opts = copy(defaults)
+  var i = 0
+  while i < len(args) {
+    let a = args[i]
+    if not a.starts_with("--") { throw Error("unknown argument '{a}'") }
+    let key = a[2:]
+    if not (key in opts) { throw Error("unknown option '--{key}'. Run 'velo run velogpt.velo help' to see the options.") }
+    if i + 1 >= len(args) { throw Error("option '--{key}' needs a value") }
+    opts[key] = args[i + 1]
+    i += 2
+  }
+  return opts
+}
+
+fn load_model_file(file: str) {
+  if not fs.exists(file) { throw Error("model file not found: {file}. Train one with: velo run --release velogpt.velo train") }
+  return model_from_map(json.parse(fs.read(file)))
+}
+
+fn save_model_file(file: str, model: GPT, tok: Tokenizer, info) {
+  let parts = file.split("/")
+  if len(parts) > 1 { fs.mkdir(join(parts[:-1], "/")) }
+  fs.write(file, json.stringify(model_to_map(model, tok, info)))
+}
+
+# ----- train -----------------------------------------------------------------
+fn cmd_train(args: list) {
+  let o = parse_opts(args, {
+    data: "data/shakespeare.txt", out: "models/model.json", steps: "2000", batch: "16",
+    context: "64", dim: "64", layers: "2", heads: "4", lr: "0.003", warmup: "100",
+    tokenizer: "char", merges: "256", "eval-every": "100", "sample-every": "500",
+    seed: "1337", resume: "", limit: "0"
+  })
+  let steps = int(o.steps)
+  let batch = int(o.batch)
+  let eval_every = int(o["eval-every"])
+  let sample_every = int(o["sample-every"])
+  let seed = int(o.seed)
+  if not fs.exists(o.data) { throw Error("text file not found: {o.data}") }
+  var text = fs.read(o.data)
+  if int(o.limit) > 0 { text = text[:int(o.limit)] }
+  print("Text: {o.data} ({len(text)} characters)")
+
+  var model = nil
+  var tok = nil
+  var ids = []
+  if o.resume != "" {
+    let loaded = load_model_file(o.resume)
+    model = loaded.model
+    tok = loaded.tokenizer
+    ids = tok.encode(text)
+    print("Resumed from {o.resume}")
+  } else {
+    if o.tokenizer == "bpe" {
+      let merges = int(o.merges)
+      print("Learning {merges} byte-pair merges...")
+      let t0 = time.perf()
+      let r = bpe_tokenizer(text, merges, fn(k, total, piece) {
+        if k % 64 == 0 or k == total { print("  merge {k}/{total}: {repr(piece)}") }
+      })
+      tok = r.tokenizer
+      ids = r.ids
+      print("  done in {(time.perf() - t0) / 1000.0:.1f} s")
+    } else if o.tokenizer == "char" {
+      tok = char_tokenizer(text)
+      ids = tok.encode(text)
+    } else {
+      throw Error("--tokenizer must be char or bpe")
+    }
+    model = GPT(Config(tok.size(), int(o.context), int(o.dim), int(o.layers), int(o.heads)), seed)
+  }
+  let cfg = model.cfg
+  let T = cfg.context
+  print("Tokenizer: {tok.kind}, {tok.size()} tokens; the text has {len(ids)} tokens")
+  print("Model: {cfg.layers} layers, {cfg.heads} heads, width {cfg.dim}, context {cfg.context}, {model.count()} parameters")
+
+  # 90% of the text to learn from, 10% to check on
+  let split = floor(len(ids) * 0.9)
+  let train_ids = ids[:split]
+  let val_ids = ids[split:]
+  if len(val_ids) <= T + 1 or len(train_ids) <= T + 1 {
+    throw Error("the text is too short for a context of {T} tokens. Use a longer text or a smaller --context.")
+  }
+
+  fn get_batch(source: list, r: Rng) {
+    var x = []
+    var y = []
+    let limit = len(source) - T - 1
+    for _ in 0..batch {
+      let start = r.below(limit)
+      for j in 0..T {
+        x.push(source[start + j])
+        y.push(source[start + j + 1])
+      }
+    }
+    return {x: x, y: y}
+  }
+
+  # the same validation batches every time, so the numbers can be compared
+  let val_rng = Rng(99)
+  let val_batches = [get_batch(val_ids, val_rng) for _ in 0..4]
+  fn val_loss() -> float {
+    var total: float = 0.0
+    for vb in val_batches {
+      let l: float = no_grad(fn() => model.loss(vb.x, vb.y, batch, T).item())
+      total += l
+    }
+    return total / len(val_batches)
+  }
+  fn sample_text() -> str = Generator(model, tok, seed).generate("\n", 160, 0.8, 0, 0.95)
+
+  let rng = Rng(seed + 1)
+  let opt = AdamW(model, float(o.lr))
+  let warmup = int(o.warmup)
+  let base_lr = float(o.lr)
+  var best = 1.0e9
+  let start_time = time.perf()
+  var tick = time.perf()
+  print("Training for {steps} steps (batch {batch} x {T} tokens)...")
+  for step in 0..steps {
+    let b = get_batch(train_ids, rng)
+    model.zero_grad()
+    let loss = model.loss(b.x, b.y, batch, T)
+    backward(loss)
+    let norm = opt.clip(1.0)
+    let lr = lr_at(step, steps, base_lr, warmup)
+    opt.step(lr)
+    let last = step == steps - 1
+    if step % 10 == 0 or last {
+      let now = time.perf()
+      let per = (now - tick) / (if step == 0 { 1 } else { 10 })
+      tick = now
+      print("step {step + 1:>5}/{steps}  loss {loss.item():.4f}  lr {lr:.5f}  grad {norm:.2f}  {per:.0f} ms/step")
+    }
+    if (step + 1) % eval_every == 0 or last {
+      let vl = val_loss()
+      print("        validation loss {vl:.4f}")
+      if vl < best {
+        best = vl
+        save_model_file(o.out, model, tok, {data: o.data, steps: step + 1, val_loss: round(vl, 4), seconds: round((time.perf() - start_time) / 1000.0, 1)})
+        print("        saved {o.out}")
+      }
+    }
+    if sample_every > 0 and (step + 1) % sample_every == 0 and not last {
+      print("---- sample ----")
+      print(sample_text())
+      print("----------------")
+    }
+  }
+  print("Done in {(time.perf() - start_time) / 1000.0:.1f} s. Best validation loss {best:.4f}, saved in {o.out}")
+  print("---- sample ----")
+  print(sample_text())
+}
+
+# ----- generate and chat ---------------------------------------------------------
+fn cmd_generate(args: list, chat: bool) {
+  let o = parse_opts(args, {model: "models/shakespeare-char.json", prompt: "\n", tokens: "300", temperature: "0.8", "top-k": "0", "top-p": "0.95", seed: ""})
+  let loaded = load_model_file(o.model)
+  let seed = if o.seed == "" { floor(time.now()) % 1000000007 } else { int(o.seed) }
+  let gen = Generator(loaded.model, loaded.tokenizer, seed)
+  let count = int(o.tokens)
+  let temp = float(o.temperature)
+  let top_k = int(o["top-k"])
+  let top_p = float(o["top-p"])
+  fn write(prompt: str) {
+    print(prompt, end: "")
+    let t0 = time.perf()
+    gen.generate(prompt, count, temp, top_k, top_p, fn(piece) { print(piece, end: "") })
+    let ms = time.perf() - t0
+    print("")
+    print("[{count} tokens in {ms / 1000.0:.2f} s]")
+  }
+  if chat {
+    print("VeloGPT {VERSION}. Type the start of a text and press Enter. An empty line quits.")
+    loop {
+      let line = input("> ")
+      if isnil(line) or line == "" { break }
+      write(line)
+    }
+  } else {
+    write(o.prompt.replace_all("\\n", "\n"))
+  }
+}
+
+# ----- info -------------------------------------------------------------------
+fn cmd_info(args: list) {
+  let o = parse_opts(args, {model: "models/shakespeare-char.json"})
+  let loaded = load_model_file(o.model)
+  let c = loaded.model.cfg
+  print("{o.model}")
+  print("  parameters  {loaded.model.count()}")
+  print("  layers      {c.layers}")
+  print("  heads       {c.heads}")
+  print("  width       {c.dim}")
+  print("  context     {c.context}")
+  print("  vocabulary  {c.vocab} ({loaded.tokenizer.kind})")
+  for k, v in loaded.info { print("  {k:<11} {v}") }
+}
+
+# ----- test -------------------------------------------------------------------
+fn cmd_test() {
+  var failures = 0
+  fn check(ok: bool, name: str) {
+    print("{if ok { "ok  " } else { "FAIL" }} {name}")
+    if not ok { failures += 1 }
+  }
+
+  # 1. every gradient matches a numerical estimate
+  let cfg = Config(7, 5, 8, 2, 2)
+  let model = GPT(cfg, 7)
+  let ids = [1, 2, 3, 4, 5, 6, 0, 2, 1, 3]
+  let targets = [2, 3, 4, 5, 6, 0, 1, 1, 3, 4]
+  model.zero_grad()
+  let loss = model.loss(ids, targets, 2, 5)
+  backward(loss)
+  fn loss_now() -> float = no_grad(fn() => model.loss(ids, targets, 2, 5).item())
+  let eps = 0.00001
+  var worst = 0.0
+  var bad = ""
+  let rng = Rng(3)
+  for name in model.names {
+    let t = model.get(name)
+    for _ in 0..4 {
+      let i = rng.below(t.size())
+      let old = t.data[i]
+      t.data[i] = old + eps
+      let up = loss_now()
+      t.data[i] = old - eps
+      let down = loss_now()
+      t.data[i] = old
+      let num = (up - down) / (2.0 * eps)
+      let ana = t.grad[i]
+      let err = abs(num - ana) / max(0.000001, abs(num) + abs(ana))
+      if err > worst { worst = err }
+      if err > 0.0001 and abs(num - ana) > 0.0000001 { bad = "{name}[{i}]" }
+    }
+  }
+  check(bad == "", "gradients of all {len(model.names)} weight matrices match numerical estimates (worst relative error {worst:.1e})")
+
+  # 2. generation with the key/value cache gives the same numbers as the full model
+  let tok = char_tokenizer("abcdefg")
+  let gen = Generator(model, tok, 1)
+  let seq = [1, 2, 3, 4, 5]
+  let full = no_grad(fn() => model.forward(seq, 1, 5))
+  var diff = 0.0
+  var pos = 0
+  for id in seq {
+    let lg = gen.feed(id)
+    for j in 0..cfg.vocab {
+      let d = abs(lg[j] - full.data[pos * cfg.vocab + j])
+      if d > diff { diff = d }
+    }
+    pos += 1
+  }
+  check(diff < 0.000000001, "cached generation matches the full model (max difference {diff:.1e})")
+
+  # 3. tokenizers give back the same text
+  let text = "the cat sat on the mat, the cat ran"
+  let ct = char_tokenizer(text)
+  check(ct.decode(ct.encode(text)) == text, "character tokenizer round trip")
+  let r = bpe_tokenizer(text, 6)
+  let bt = r.tokenizer
+  check(bt.decode(r.ids) == text and bt.encode(text) == r.ids, "BPE tokenizer round trip ({len(text)} characters -> {len(r.ids)} tokens)")
+  let reloaded = tokenizer_from_map(json.parse(json.stringify(bt.to_map())))
+  check(reloaded.encode(text) == r.ids, "BPE tokenizer saved and loaded")
+
+  # 4. a model learns: the loss on a tiny text falls
+  let small_tok = char_tokenizer("abcabcabcabd")
+  let data = small_tok.encode("abcabcabcabcabcabcabcabcabcabcabcabc")
+  let m2 = GPT(Config(small_tok.size(), 8, 16, 1, 2), 3)
+  let opt = AdamW(m2, 0.01)
+  var first = 0.0
+  var last = 0.0
+  for step in 0..60 {
+    let x = data[0:8] + data[1:9] + data[2:10] + data[3:11]
+    let y = data[1:9] + data[2:10] + data[3:11] + data[4:12]
+    m2.zero_grad()
+    let l = m2.loss(x, y, 4, 8)
+    backward(l)
+    opt.clip(1.0)
+    opt.step(0.01)
+    if step == 0 { first = l.item() }
+    last = l.item()
+  }
+  check(last < first * 0.3, "training lowers the loss ({first:.3f} -> {last:.3f})")
+  let g2 = Generator(m2, small_tok, 1)
+  let out = g2.generate("abc", 5, 0.0)
+  check(out == "abcab", "the trained model continues 'abc' with 'abcab' (got '{out}')")
+
+  # 5. saving and loading keeps the model
+  let saved = model_from_map(json.parse(json.stringify(model_to_map(m2, small_tok, {}))))
+  let g3 = Generator(saved.model, saved.tokenizer, 1)
+  check(g3.generate("abc", 5, 0.0) == out, "a saved and loaded model writes the same text")
+
+  if failures > 0 {
+    print("{failures} test(s) failed")
+    exit(1)
+  }
+  print("all tests passed")
+}
+
+# ----- main --------------------------------------------------------------------
+fn main(args: list) {
+  if len(args) == 0 or args[0] in ["help", "--help", "-h"] {
+    print(USAGE)
+    return
+  }
+  let cmd = args[0]
+  let rest = args[1:]
+  try {
+    match cmd {
+      "train" => cmd_train(rest),
+      "generate" => cmd_generate(rest, false),
+      "chat" => cmd_generate(rest, true),
+      "info" => cmd_info(rest),
+      "test" => cmd_test(),
+      "version" => print("VeloGPT {VERSION}"),
+      _ => {
+        print("Unknown command '{cmd}'.\n")
+        print(USAGE)
+        exit(1)
+      }
+    }
+  } catch e {
+    print("Error: {e.message}")
+    exit(1)
+  }
+}
+
+main(argv)

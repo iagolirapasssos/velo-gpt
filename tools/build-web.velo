@@ -1,0 +1,53 @@
+# Builds the web page in site/: joins the model part of velogpt.velo and the page
+# code (web/app.velo) into one Velo program inside index.html, and copies the
+# models and velo.js.
+#
+#   velo run tools/build-web.velo --velojs path/to/velo.js
+use fs
+use path
+
+var velojs = ""
+var out = "site"
+var i = 0
+while i < len(argv) {
+  if argv[i] == "--velojs" { velojs = argv[i + 1] }
+  if argv[i] == "--out" { out = argv[i + 1] }
+  i += 2
+}
+
+# the model part of velogpt.velo: everything before the terminal commands
+let full = fs.read("velogpt.velo")
+let marker = "\n# COMMANDS (terminal only)"
+let cut = full.find(marker)
+if cut < 0 {
+  print("velogpt.velo has no COMMANDS section")
+  exit(1)
+}
+let lib = full[:cut]
+let app = fs.read("web/app.velo")
+let program = lib + "\n\n# ----- page -----\n\n" + app
+if "</script" in program.lower() {
+  print("The Velo code must not contain a closing script tag")
+  exit(1)
+}
+let template = fs.read("web/index.html")
+if not ("/*VELOGPT_SOURCE*/" in template) {
+  print("web/index.html has no /*VELOGPT_SOURCE*/ placeholder")
+  exit(1)
+}
+fs.mkdir(out)
+fs.mkdir(path.join(out, "models"))
+fs.write(path.join(out, "index.html"), template.replace_all("/*VELOGPT_SOURCE*/", program))
+fs.write(path.join(out, "velogpt-web.velo"), program)
+for name in fs.list("models") {
+  if name.ends_with(".json") {
+    fs.copy(path.join("models", name), path.join(out, "models", name))
+    print("  models/{name}")
+  }
+}
+if velojs != "" {
+  fs.copy(velojs, path.join(out, "velo.js"))
+  print("  velo.js")
+}
+fs.write(path.join(out, ".nojekyll"), "")
+print("Web page written to {out}/index.html ({len(program)} characters of Velo)")
