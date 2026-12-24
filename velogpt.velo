@@ -434,7 +434,7 @@ fn embed(tok: Tensor, pos: Tensor, ids: list, steps: int) -> Tensor {
 # qkv: [batch*steps, 3*c] with queries, keys and values side by side.
 # Every position looks only at itself and the positions before it.
 fn attention(qkv: Tensor, batch: int, steps: int, heads: int) -> Tensor {
-  let c3 = qkv.cols
+  let c3: int = qkv.cols
   let c = c3 // 3
   let hs = c // heads
   let scale: float = 1.0 / math.sqrt(hs)
