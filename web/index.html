@@ -179,8 +179,9 @@ footer { text-align: center; color: var(--muted); font-size: 13px; padding: 30px
   <section class="card wide">
     <h3><span class="ms">terminal</span> <span data-i18n="cli_title">Run it on your computer</span></h3>
     <p class="small" data-i18n="cli_text">Install Velo, download this repository and train or generate from the terminal:</p>
-    <pre class="code">velo run --release train.velo --data data/shakespeare.txt --out models/my-model.json
-velo run --release generate.velo --model models/my-model.json --prompt "ROMEO:"</pre>
+    <pre class="code">velo run --release velogpt.velo generate --prompt "ROMEO:"
+velo run --release velogpt.velo train --data my-text.txt --out models/my-model.json
+velo run --release velogpt.velo generate --model models/my-model.json --prompt "Once"</pre>
   </section>
 </main>
 <footer><span data-i18n="footer">Made with Velo by Prof. Iago Lira.</span> <a href="https://github.com/iagolirapasssos/velo-lang">Velo</a> · <a href="https://github.com/iagolirapasssos/velo-gpt">VeloGPT</a></footer>
