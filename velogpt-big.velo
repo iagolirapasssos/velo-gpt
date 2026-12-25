@@ -20,6 +20,11 @@ let BIG_VERSION = "1.0.0"
 let BIG_MODEL_URL = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf"
 let BIG_MODEL_FILE = "models/big/qwen2.5-0.5b-instruct-q8_0.gguf"
 let BIG_MODEL_NAME = "Qwen2.5 0.5B Instruct (8-bit)"
+# Models that VeloGPT Big can download (all Apache 2.0, by the Qwen team).
+let BIG_MODELS = {
+  "0.5b": {name: "Qwen2.5 0.5B Instruct (8-bit)", mb: 676, params: "494 million", url: BIG_MODEL_URL, file: BIG_MODEL_FILE},
+  "1.5b": {name: "Qwen2.5 1.5B Instruct (8-bit)", mb: 1894, params: "1.5 billion", url: "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q8_0.gguf", file: "models/big/qwen2.5-1.5b-instruct-q8_0.gguf"}
+}
 let BIG_SYSTEM = "You are VeloGPT, a helpful assistant. Always answer in the same language as the user's last message: in Portuguese when the user writes in Portuguese, in English when the user writes in English. Be clear and correct, and say so when you are not sure."
 
 # How many tokens of a prompt go through the model at once (more is faster
@@ -1036,8 +1041,9 @@ Model: {BIG_MODEL_NAME}, 494 million parameters, English and Portuguese
 (and about 27 other languages). Apache 2.0, by the Qwen team (Alibaba Cloud).
 
 Usage:
-  velo run --release velogpt-big.velo download
-      downloads the model (676 MB) to {BIG_MODEL_FILE}
+  velo run --release velogpt-big.velo download [--size 0.5b|1.5b]
+      downloads the model: 0.5b (676 MB, the default) or 1.5b (1.9 GB,
+      better answers, about 3 times slower)
   velo run --release velogpt-big.velo chat [options]
       talk with the model; type /new to start over and /quit to leave
   velo run --release velogpt-big.velo ask "your question" [options]
@@ -1047,7 +1053,8 @@ Usage:
       checks the GGUF reader, the tokenizer and the math with a tiny model
 
 Options:
-  --model FILE        GGUF model file (default {BIG_MODEL_FILE})
+  --size 0.5b|1.5b    which downloaded model to use (default 0.5b)
+  --model FILE        any GGUF file of a qwen2 model with Q8_0, F16 or F32 weights
   --threads N         CPU cores to use (default: all)
   --tokens N          longest answer, in tokens (default 400)
   --temperature X     0 always picks the most likely token (default 0.7)
@@ -1087,7 +1094,14 @@ fn read_file_bytes(file: str) {
   return nodefs.readFileSync(file)
 }
 
+fn model_path(o) -> str {
+  if o.model != "" { return o.model }
+  if not (o.size in BIG_MODELS) { throw Error("unknown --size '{o.size}': use 0.5b or 1.5b") }
+  return BIG_MODELS[o.size].file
+}
+
 async fn open_model(o) {
+  o.model = model_path(o)
   let threads = if o.threads == "" { parallel.cpus() } else { int(o.threads) }
   let t0 = time.now()
   print("Loading {o.model} ...")
@@ -1113,7 +1127,7 @@ fn sampler_from(c: BigChat, o) {
   c.sampler.top_k = int(o["top-k"])
 }
 
-let BIG_DEFAULTS = {model: BIG_MODEL_FILE, threads: "", tokens: "400", temperature: "0.7", "top-p": "0.8", "top-k": "20", seed: "0", context: "2048", system: "", say: ""}
+let BIG_DEFAULTS = {model: "", size: "0.5b", threads: "", tokens: "400", temperature: "0.7", "top-p": "0.8", "top-k": "20", seed: "0", context: "2048", system: "", say: ""}
 
 async fn answer_one(c: BigChat, text: str, o) {
   print("You: {text}")
@@ -1177,6 +1191,7 @@ async fn cmd_big_ask(args: list) {
 
 fn cmd_big_info(args: list) {
   let o = big_opts(args, BIG_DEFAULTS)
+  o.model = model_path(o)
   let bytes = read_file_bytes(o.model)
   let g = gguf_parse(bytes)
   let meta = g.meta
@@ -1193,15 +1208,18 @@ fn cmd_big_info(args: list) {
 }
 
 async fn cmd_big_download(args: list) {
-  let o = big_opts(args, {model: BIG_MODEL_FILE, url: BIG_MODEL_URL})
-  let file = o.model
+  let o = big_opts(args, {size: "0.5b", model: "", url: ""})
+  if not (o.size in BIG_MODELS) { throw Error("unknown --size '{o.size}': use 0.5b or 1.5b") }
+  let info = BIG_MODELS[o.size]
+  if o.url == "" { o.url = info.url }
+  let file = if o.model == "" { info.file } else { o.model }
   if nodefs.existsSync(file) {
     print("Already downloaded: {file}")
     return nil
   }
   let parts = file.split("/")
   if len(parts) > 1 { nodefs.mkdirSync(join(parts[:-1], "/"), {recursive: true}) }
-  print("Downloading {BIG_MODEL_NAME} from {o.url}")
+  print("Downloading {info.name} ({info.mb} MB) from {o.url}")
   let res = await fetch(o.url)
   if not res.ok { throw Error("download failed: HTTP {res.status}") }
   let total = int(res.headers.get("content-length") ?? "0")
@@ -1223,7 +1241,8 @@ async fn cmd_big_download(args: list) {
   nodefs.closeSync(fd)
   nodefs.renameSync(file + ".part", file)
   print("")
-  print("Saved {file}. Now try: velo run --release velogpt-big.velo chat")
+  let size_opt = if o.size == "0.5b" { "" } else { " --size {o.size}" }
+  print("Saved {file}. Now try: velo run --release velogpt-big.velo chat{size_opt}")
 }
 
 # ----- test: a tiny model written to a GGUF file in memory --------------------
@@ -1556,7 +1575,7 @@ async fn cmd_big_test() {
 # velo run --release velogpt-big.velo probe --file checks.json --out result.json
 # checks.json: {texts: [...], prompts: [...], tokens: N}
 async fn cmd_big_probe(args: list) {
-  let o = big_opts(args, {model: BIG_MODEL_FILE, threads: "", context: "2048", file: "", out: "probe.json", tokens: "24"})
+  let o = big_opts(args, {model: "", size: "0.5b", threads: "", context: "2048", file: "", out: "probe.json", tokens: "24"})
   let checks = JSON.parse(nodefs.readFileSync(o.file, "utf8"))
   let s = await open_model(o)
   let m = s.model
@@ -1598,17 +1617,23 @@ async fn big_main() {
   let args = argv
   let cmd = if len(args) > 0 { args[0] } else { "help" }
   let rest = args[1:]
-  if cmd == "chat" { await cmd_big_chat(rest) }
-  else if cmd == "ask" { await cmd_big_ask(rest) }
-  else if cmd == "download" { await cmd_big_download(rest) }
-  else if cmd == "info" { cmd_big_info(rest) }
-  else if cmd == "test" { await cmd_big_test() }
-  else if cmd == "probe" { await cmd_big_probe(rest) }
-  else if cmd == "tiny" {
-    # writes the tiny test model, for testing the web page
-    nodefs.writeFileSync(if len(rest) > 0 { rest[0] } else { "tiny.gguf" }, tiny_test_model().file)
+  try {
+    if cmd == "chat" { await cmd_big_chat(rest) }
+    else if cmd == "ask" { await cmd_big_ask(rest) }
+    else if cmd == "download" { await cmd_big_download(rest) }
+    else if cmd == "info" { cmd_big_info(rest) }
+    else if cmd == "test" { await cmd_big_test() }
+    else if cmd == "probe" { await cmd_big_probe(rest) }
+    else if cmd == "tiny" {
+      # writes the tiny test model, for testing the web page
+      nodefs.writeFileSync(if len(rest) > 0 { rest[0] } else { "tiny.gguf" }, tiny_test_model().file)
+    }
+    else if cmd == "version" { print("VeloGPT Big {BIG_VERSION}") }
+    else { print(BIG_USAGE) }
+  } catch e {
+    print("Error: {e.message}")
+    exit(1)
   }
-  else { print(BIG_USAGE) }
 }
 
 await big_main()

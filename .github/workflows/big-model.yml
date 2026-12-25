@@ -47,3 +47,28 @@ jobs:
           pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
           pip install --quiet transformers gguf accelerate
           BIG_GGUF="$PWD/models/big/qwen2.5-0.5b-instruct-q8_0.gguf" python tools/check-big.py tools/big-checks.json "$RUNNER_TEMP/probe.json"
+  bigger:
+    # the 1.5 billion parameter model: answers only (it is about 3 times slower)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Get the VelloScript compiler
+        run: |
+          git clone --depth 1 https://github.com/iagolirapasssos/velo-lang "$RUNNER_TEMP/velo-lang"
+          cd "$RUNNER_TEMP/velo-lang" && npm ci && npm run bundle
+          echo "VELO=node $RUNNER_TEMP/velo-lang/src/cli/velo.js" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        with:
+          path: models/big
+          key: qwen2.5-1.5b-instruct-q8_0
+      - name: Download the 1.5B model
+        run: $VELO run --release velogpt-big.velo download --size 1.5b
+      - name: Model information
+        run: $VELO run --release velogpt-big.velo info --size 1.5b
+      - name: Answer questions in English and Portuguese
+        run: |
+          $VELO run --release velogpt-big.velo chat --size 1.5b --seed 1 --tokens 120 --say "What is the capital of France?|Explique o que é gravidade em duas frases.|Quem escreveu Dom Casmurro?|Write a Python function that reverses a string."
