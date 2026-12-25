@@ -4,7 +4,7 @@ name: Big model
 on:
   workflow_dispatch:
   push:
-    branches: [big-model]
+    branches: [main]
     paths: [velogpt-big.velo, tools/check-big.py, tools/big-checks.json, .github/workflows/big-model.yml]
   schedule:
     - cron: "0 6 * * 1"
@@ -48,7 +48,7 @@ jobs:
           pip install --quiet transformers gguf accelerate
           BIG_GGUF="$PWD/models/big/qwen2.5-0.5b-instruct-q8_0.gguf" python tools/check-big.py tools/big-checks.json "$RUNNER_TEMP/probe.json"
   bigger:
-    # the 1.5 billion parameter model: answers only (it is about 3 times slower)
+    # the 1.5 billion parameter model: answers only (it is about half as fast)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

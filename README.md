@@ -17,6 +17,36 @@ Of with it be in the gounders ready,
 Your prinks henry bear, thouse words and I have incour lead.
 ```
 
+## VeloGPT Big: ask anything, in English or Portuguese
+
+[`velogpt-big.velo`](velogpt-big.velo) runs a large open language model, **Qwen2.5 0.5B Instruct** (494 million parameters, Apache 2.0, by the Qwen team at Alibaba Cloud), with code written only in VelloScript: the GGUF file reader, the byte-level BPE tokenizer, the transformer (RMSNorm, rotary positions, grouped-query attention with a key/value cache, SwiGLU, 8-bit matrix products on every CPU core) and the sampler. It answers general questions, explains and writes code, and translates, in English, Portuguese and about 27 other languages.
+
+**Try it in your browser:** https://iagolirapasssos.github.io/velo-gpt/big.html (downloads the 676 MB model once; a computer works better than a phone).
+
+```sh
+velo run --release velogpt-big.velo download     # 676 MB, once
+velo run --release velogpt-big.velo chat
+velo run --release velogpt-big.velo ask "Qual é a capital do Brasil?"
+```
+
+```text
+You: What is the capital of France?
+VeloGPT: The capital of France is Paris.
+You: Qual é a capital do Brasil?
+VeloGPT: A capital do Brasil é Brasília.
+You: Write a Python function that reverses a string.
+VeloGPT: Certainly! Here's a simple Python function to reverse a string:
+
+def reverse_string(s):
+    return s[::-1]
+```
+
+**How good and how fast.** On a 4-core computer (GitHub Actions) the model writes about 2 pieces of text per second after reading the question for 6 to 10 seconds; in the browser it uses one core and is slower. It is a small model by today's standards: it gets common facts and simple code right, but it can be wrong about facts, numbers and recent events, so check important answers. For better answers, `download --size 1.5b` gets Qwen2.5 1.5B Instruct (1.9 GB) and `chat --size 1.5b` uses it; it writes about 1 piece per second on 4 cores. Any GGUF file of a `qwen2` model with Q8_0, F16 or F32 weights works with `--model FILE`.
+
+**Checked against the reference.** The workflow [`big-model.yml`](.github/workflows/big-model.yml) downloads the model and compares VeloGPT Big with the official Python code (Hugging Face `transformers`): the tokenizer gives the same token numbers on all test texts, the scores of the next token match the same 8-bit weights to within 0.00002, and the most likely next token is the same as with the full 32-bit weights. `velo run --release velogpt-big.velo test` checks the file reader, the tokenizer and the math with a tiny model.
+
+The model is not trained here: training a model this size takes thousands of GPU hours. VeloGPT Big is the part that runs it, written in VelloScript; the small models below are the ones trained from scratch in VelloScript.
+
 ## Chat in English and Portuguese
 
 VeloGPT Chat is a small conversation model trained on [`data/chat.txt`](data/chat.txt): thousands of short conversations in English and Portuguese, made by [`tools/make-chat-data.velo`](tools/make-chat-data.velo) from the topics in [`data/chat-intents.json`](data/chat-intents.json) (greetings, programming, AI, some science, the Velo language, jokes). Talk to it on the [web page](https://iagolirapasssos.github.io/velo-gpt/) or in the terminal:
@@ -197,5 +227,7 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the
 VeloGPT uses the same license as Python: the PSF License Agreement (version 2), with VeloGPT and its author in place of Python and the Python Software Foundation. See [LICENSE](LICENSE).
 
 The training text in `data/` is from Shakespeare's plays, which are in the public domain.
+
+The Qwen2.5 models that VeloGPT Big downloads are not part of this repository. They are © Alibaba Cloud (the Qwen team) under the [Apache License 2.0](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/LICENSE), and are downloaded from [Hugging Face](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF).
 
 Made by Prof. Iago Lira ([YouTube](https://www.youtube.com/@prof.iagolira)) with [Velo](https://github.com/iagolirapasssos/velo-lang).

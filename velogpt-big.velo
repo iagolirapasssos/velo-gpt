@@ -1043,7 +1043,7 @@ Model: {BIG_MODEL_NAME}, 494 million parameters, English and Portuguese
 Usage:
   velo run --release velogpt-big.velo download [--size 0.5b|1.5b]
       downloads the model: 0.5b (676 MB, the default) or 1.5b (1.9 GB,
-      better answers, about 3 times slower)
+      better answers, about half as fast)
   velo run --release velogpt-big.velo chat [options]
       talk with the model; type /new to start over and /quit to leave
   velo run --release velogpt-big.velo ask "your question" [options]
