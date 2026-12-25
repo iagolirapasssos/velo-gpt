@@ -1,0 +1,19 @@
+{
+  "texts": [
+    "Hello, world! How are you today?",
+    "Olá, mundo! Como você está hoje? Ação, coração, São Paulo, pão.",
+    "The year 2026 has 365 days; 3.14159 is pi.",
+    "Don't stop. We'll see. They're here, I'm ok, you've done it, he'd go.",
+    "def soma(a, b):\n    return a + b\n\nprint(soma(2, 3))",
+    "Espaços   múltiplos\t\tcom tabs\n\n\nlinhas e emoji 😀🚀 ✓",
+    "<|im_start|>user\nQual é a capital do Brasil?<|im_end|>\n<|im_start|>assistant\n",
+    "ÁÉÍÓÚ àèìòù âêîôû ãõ ç ñ ü — “aspas” ‘simples’ …",
+    "   leading spaces and trailing   ",
+    "VelloScript é uma linguagem de programação brasileira."
+  ],
+  "prompts": [
+    "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n",
+    "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nQual é a capital do Brasil? Responda em português.<|im_end|>\n<|im_start|>assistant\n",
+    "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nExplique em uma frase o que é a fotossíntese.<|im_end|>\n<|im_start|>assistant\n"
+  ]
+}

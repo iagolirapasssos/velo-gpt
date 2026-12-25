@@ -1,0 +1,49 @@
+name: Big model
+# Downloads Qwen2.5 0.5B Instruct, runs it with VeloGPT Big (velogpt-big.velo)
+# and compares the tokens and scores with the reference Python code.
+on:
+  workflow_dispatch:
+  push:
+    branches: [big-model]
+    paths: [velogpt-big.velo, tools/check-big.py, tools/big-checks.json, .github/workflows/big-model.yml]
+  schedule:
+    - cron: "0 6 * * 1"
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Get the VelloScript compiler
+        run: |
+          git clone --depth 1 https://github.com/iagolirapasssos/velo-lang "$RUNNER_TEMP/velo-lang"
+          cd "$RUNNER_TEMP/velo-lang" && npm ci && npm run bundle
+          echo "VELO=node $RUNNER_TEMP/velo-lang/src/cli/velo.js" >> "$GITHUB_ENV"
+      - name: Tests with a tiny model
+        run: $VELO run --release velogpt-big.velo test
+      - uses: actions/cache@v4
+        with:
+          path: models/big
+          key: qwen2.5-0.5b-instruct-q8_0
+      - name: Download the model
+        run: $VELO run --release velogpt-big.velo download
+      - name: Model information
+        run: $VELO run --release velogpt-big.velo info
+      - name: Answer questions in English and Portuguese
+        run: |
+          $VELO run --release velogpt-big.velo chat --seed 1 --tokens 120 --say "What is the capital of France?|Qual é a capital do Brasil?|Explique o que é gravidade em duas frases.|Write a Python function that reverses a string."
+      - name: Numbers for the comparison
+        run: $VELO run --release velogpt-big.velo probe --file tools/big-checks.json --out "$RUNNER_TEMP/probe.json" --tokens 24
+      - name: Compare with the reference (transformers)
+        run: |
+          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --quiet transformers
+          python tools/check-big.py tools/big-checks.json "$RUNNER_TEMP/probe.json"

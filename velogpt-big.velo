@@ -1,0 +1,1565 @@
+# VeloGPT Big: a large language model that answers questions in English and
+# Portuguese, run by code written only in VelloScript.
+#
+# The model is Qwen2.5 0.5B Instruct (494 million parameters, Apache 2.0, by the
+# Qwen team at Alibaba Cloud), read from its GGUF file with 8-bit weights. This
+# file does everything else itself, in VelloScript:
+#   - reads the GGUF file format (header, metadata, tensors)
+#   - the byte-level BPE tokenizer (the same pieces and merges as Qwen)
+#   - the transformer: RMSNorm, rotary positions, grouped-query attention with
+#     a key/value cache, SwiGLU feed-forward, 8-bit matrix products
+#   - sampling with temperature, top-k, top-p and a repetition penalty
+#   - the chat format, with conversations that remember earlier messages
+#
+# The part above the COMMANDS line runs in the terminal and on the web page.
+# Run `velo run --release velogpt-big.velo help` to see the commands.
+
+use math
+
+let BIG_VERSION = "1.0.0"
+let BIG_MODEL_URL = "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf"
+let BIG_MODEL_FILE = "models/big/qwen2.5-0.5b-instruct-q8_0.gguf"
+let BIG_MODEL_NAME = "Qwen2.5 0.5B Instruct (8-bit)"
+let BIG_SYSTEM = "You are VeloGPT, a helpful assistant. Always answer in the same language as the user's last message: in Portuguese when the user writes in Portuguese, in English when the user writes in English. Be clear and correct, and say so when you are not sure."
+
+# How many tokens of a prompt go through the model at once (more is faster
+# per token, but uses more memory).
+let CHUNK = 16
+
+# ---------------------------------------------------------------------------
+# Random numbers (xorshift32), so a seed gives the same answer every time
+# ---------------------------------------------------------------------------
+
+class BigRng {
+  s: int = 2463534242
+  fn init(seed: int) {
+    self.s = (seed | 0) ^ 1831565813
+    if self.s == 0 { self.s = 2463534242 }
+    for _ in 0..8 { self.next_u32() }
+  }
+  fn next_u32() -> int {
+    var x: int = self.s
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 17) & 32767)
+    x = x ^ (x << 5)
+    self.s = x | 0
+    return self.s & 2147483647
+  }
+  fn float() -> float = self.next_u32() / 2147483648.0
+}
+
+# ---------------------------------------------------------------------------
+# Half-precision numbers (16 bits), used by the scales of 8-bit blocks
+# ---------------------------------------------------------------------------
+
+fn half_to_float(h: int) -> float {
+  let sign = (h >> 15) & 1
+  let e = (h >> 10) & 31
+  let f = h & 1023
+  var v = 0.0
+  if e == 0 {
+    v = f * 5.960464477539063e-8
+  } else if e == 31 {
+    v = if f == 0 { inf } else { nan }
+  } else {
+    v = (1.0 + f / 1024.0) * 2.0 ** (e - 15)
+  }
+  if sign == 1 { return -v }
+  return v
+}
+
+var HALF_TABLE = nil
+fn half_table() {
+  if HALF_TABLE == nil {
+    let t = Float64Array(65536)
+    for h in 0..65536 { t[h] = half_to_float(h) }
+    HALF_TABLE = t
+  }
+  return HALF_TABLE
+}
+
+fn float_to_half(v: float) -> int {
+  # round to the nearest half-precision number (used to write test files)
+  if v == 0.0 { return 0 }
+  var sign = 0
+  var x = v
+  if x < 0.0 {
+    sign = 32768
+    x = -x
+  }
+  var e = floor(math.log2(x))
+  if e < -14 { return sign | round(x / 5.960464477539063e-8) }
+  if e > 15 { return sign | 31744 }
+  var f = round((x / 2.0 ** e - 1.0) * 1024.0)
+  if f == 1024 {
+    f = 0
+    e += 1
+  }
+  return sign | ((e + 15) << 10) | f
+}
+
+# ---------------------------------------------------------------------------
+# GGUF files: the format llama.cpp uses for models
+# ---------------------------------------------------------------------------
+
+let GGUF_F32 = 0
+let GGUF_F16 = 1
+let GGUF_Q8_0 = 8
+
+class GgufReader {
+  bytes = nil
+  view = nil
+  pos: int = 0
+  text = nil
+  fn init(bytes) {
+    self.bytes = bytes
+    self.view = DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    self.pos = 0
+    self.text = TextDecoder("utf-8")
+  }
+  fn u8() -> int {
+    let v = self.view.getUint8(self.pos)
+    self.pos += 1
+    return v
+  }
+  fn u16() -> int {
+    let v = self.view.getUint16(self.pos, true)
+    self.pos += 2
+    return v
+  }
+  fn u32() -> int {
+    let v = self.view.getUint32(self.pos, true)
+    self.pos += 4
+    return v
+  }
+  fn i32() -> int {
+    let v = self.view.getInt32(self.pos, true)
+    self.pos += 4
+    return v
+  }
+  fn u64() -> int {
+    let lo = self.view.getUint32(self.pos, true)
+    let hi = self.view.getUint32(self.pos + 4, true)
+    self.pos += 8
+    return hi * 4294967296 + lo
+  }
+  fn f32() -> float {
+    let v = self.view.getFloat32(self.pos, true)
+    self.pos += 4
+    return v
+  }
+  fn f64() -> float {
+    let v = self.view.getFloat64(self.pos, true)
+    self.pos += 8
+    return v
+  }
+  fn str() -> str {
+    let n = self.u64()
+    let s = self.text.decode(self.bytes.subarray(self.pos, self.pos + n))
+    self.pos += n
+    return s
+  }
+  fn value(kind: int) {
+    if kind == 0 { return self.u8() }
+    if kind == 1 {
+      let v = self.view.getInt8(self.pos)
+      self.pos += 1
+      return v
+    }
+    if kind == 2 { return self.u16() }
+    if kind == 3 {
+      let v = self.view.getInt16(self.pos, true)
+      self.pos += 2
+      return v
+    }
+    if kind == 4 { return self.u32() }
+    if kind == 5 { return self.i32() }
+    if kind == 6 { return self.f32() }
+    if kind == 7 { return self.u8() != 0 }
+    if kind == 8 { return self.str() }
+    if kind == 9 {
+      let item = self.u32()
+      let n = self.u64()
+      var items = []
+      for _ in 0..n { items.push(self.value(item)) }
+      return items
+    }
+    if kind == 10 { return self.u64() }
+    if kind == 11 {
+      let lo = self.view.getUint32(self.pos, true)
+      let hi = self.view.getInt32(self.pos + 4, true)
+      self.pos += 8
+      return hi * 4294967296 + lo
+    }
+    if kind == 12 { return self.f64() }
+    throw Error("GGUF: unknown value type {kind}")
+  }
+}
+
+# Reads the header of a GGUF file: its metadata and where each tensor is.
+fn gguf_parse(bytes) {
+  let r = GgufReader(bytes)
+  if r.u32() != 1179993927 { throw Error("this is not a GGUF file") }
+  let version = r.u32()
+  if version < 2 { throw Error("GGUF version {version} is too old") }
+  let n_tensors = r.u64()
+  let n_meta = r.u64()
+  let meta = Map()
+  for _ in 0..n_meta {
+    let key = r.str()
+    let kind = r.u32()
+    meta.set(key, r.value(kind))
+  }
+  let tensors = Map()
+  for _ in 0..n_tensors {
+    let name = r.str()
+    let n_dims = r.u32()
+    var dims = []
+    for _ in 0..n_dims { dims.push(r.u64()) }
+    let kind = r.u32()
+    let offset = r.u64()
+    tensors.set(name, {name: name, dims: dims, kind: kind, offset: offset})
+  }
+  var align = 32
+  if meta.has("general.alignment") { align = meta.get("general.alignment") }
+  let data = ((r.pos + align - 1) // align) * align
+  return {version: version, meta: meta, tensors: tensors, data: data}
+}
+
+# ---------------------------------------------------------------------------
+# 8-bit matrices. Each row is cut into blocks of 32 numbers; a block keeps one
+# scale and 32 whole numbers from -128 to 127 (stored with 128 added, 0..255).
+# ---------------------------------------------------------------------------
+
+class Mat {
+  rows: int = 0
+  cols: int = 0
+  w = nil      # bytes, rows * cols
+  sc = nil     # one scale per block of 32, rows * cols / 32
+}
+
+# Copies one GGUF tensor into rows row0.. of a matrix (so several tensors with
+# the same width can share one matrix, like the query, key and value weights).
+fn put_tensor(bytes, info, m: Mat, row0: int) {
+  let cols = info.dims[0]
+  var rows = 1
+  for d in info.dims[1:] { rows *= d }
+  if cols != m.cols { throw Error("tensor {info.name}: width {cols}, expected {m.cols}") }
+  let w = m.w
+  let sc = m.sc
+  let nb = cols // 32
+  if info.kind == GGUF_Q8_0 {
+    copy_q8(bytes, info.offset, w, sc, row0 * cols, row0 * nb, rows * nb, half_table())
+  } else if info.kind == GGUF_F16 or info.kind == GGUF_F32 {
+    let view = DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    let block = Float64Array(32)
+    for b in 0..rows * nb {
+      for j in 0..32 {
+        let i = b * 32 + j
+        if info.kind == GGUF_F32 {
+          block[j] = view.getFloat32(info.offset + i * 4, true)
+        } else {
+          block[j] = half_to_float(view.getUint16(info.offset + i * 2, true))
+        }
+      }
+      quantize_block(block, w, sc, row0 * cols + b * 32, row0 * nb + b)
+    }
+  } else {
+    throw Error("tensor {info.name}: type {info.kind} is not supported (use an 8-bit Q8_0, F16 or F32 file)")
+  }
+}
+
+fn copy_q8(bytes: [int], src0: int, w: [int], sc: [float], w0: int, s0: int, blocks: int, table: [float]) {
+  var src = src0
+  for i in 0..blocks {
+    sc[s0 + i] = table[bytes[src] | (bytes[src + 1] << 8)]
+    let d = w0 + i * 32
+    for j in 0..32 { w[d + j] = bytes[src + 2 + j] ^ 128 }
+    src += 34
+  }
+}
+
+fn quantize_block(block: [float], w: [int], sc: [float], w0: int, s0: int) {
+  var amax = 0.0
+  for j in 0..32 { amax = max(amax, abs(block[j])) }
+  let d = half_to_float(float_to_half(amax / 127.0))
+  sc[s0] = d
+  for j in 0..32 {
+    var q = 0
+    if d > 0.0 { q = round(block[j] / d) }
+    q = min(127, max(-128, q))
+    w[w0 + j] = q + 128
+  }
+}
+
+# A vector of plain numbers (norm weights and biases).
+fn get_vector(bytes, info) {
+  var n = 1
+  for d in info.dims { n *= d }
+  let out = Float64Array(n)
+  let view = DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  for i in 0..n {
+    if info.kind == GGUF_F32 {
+      out[i] = view.getFloat32(info.offset + i * 4, true)
+    } else if info.kind == GGUF_F16 {
+      out[i] = half_to_float(view.getUint16(info.offset + i * 2, true))
+    } else {
+      throw Error("tensor {info.name}: type {info.kind} is not supported for a vector")
+    }
+  }
+  return out
+}
+
+# out[t * rows + r] = sum over k of W[r, k] * x[t * cols + k], for rows start..end
+# and n inputs. xs holds the sum of each block of 32 numbers of x, which
+# removes the 128 added to every weight. This function runs on every core.
+fn mm_rows(start: int, end: int, w: [int], sc: [float], x: [float], xs: [float], out: [float], cols: int, rows: int, n: int) {
+  let nb = cols // 32
+  for r in start..end {
+    let rb = r * nb
+    for t in 0..n {
+      var acc = 0.0
+      var p = rb * 32
+      let xo = t * cols
+      let so = t * nb
+      for b in 0..nb {
+        var q = xo + b * 32
+        var s = 0.0
+        for u in 0..4 {
+          s += w[p] * x[q] + w[p + 1] * x[q + 1] + w[p + 2] * x[q + 2] + w[p + 3] * x[q + 3] + w[p + 4] * x[q + 4] + w[p + 5] * x[q + 5] + w[p + 6] * x[q + 6] + w[p + 7] * x[q + 7]
+          p += 8
+          q += 8
+        }
+        acc += (s - 128.0 * xs[so + b]) * sc[rb + b]
+      }
+      out[t * rows + r] = acc
+    }
+  }
+  return nil
+}
+
+fn block_sums(x: [float], xs: [float], n: int, cols: int) {
+  let nb = cols // 32
+  for t in 0..n {
+    for b in 0..nb {
+      var s = 0.0
+      let o = t * cols + b * 32
+      for j in 0..32 { s += x[o + j] }
+      xs[t * nb + b] = s
+    }
+  }
+}
+
+# One row of an 8-bit matrix as plain numbers (used for the token embeddings).
+fn mat_row(w: [int], sc: [float], row: int, cols: int, out: [float], o: int) {
+  let nb = cols // 32
+  for j in 0..cols { out[o + j] = (w[row * cols + j] - 128) * sc[row * nb + j // 32] }
+}
+
+# ---------------------------------------------------------------------------
+# Small vector operations
+# ---------------------------------------------------------------------------
+
+fn rms_norm(x: [float], g: [float], out: [float], n: int, dim: int, eps: float) {
+  for t in 0..n {
+    let o = t * dim
+    var ss = 0.0
+    for i in 0..dim { ss += x[o + i] * x[o + i] }
+    let k = 1.0 / math.sqrt(ss / dim + eps)
+    for i in 0..dim { out[o + i] = x[o + i] * k * g[i] }
+  }
+}
+
+# Rotary positions, "half" style: number i turns together with number i + half.
+fn rope(v: [float], o: int, heads: int, hd: int, pos: int, cosv: [float], sinv: [float]) {
+  let half = hd // 2
+  let base = pos * half
+  for h in 0..heads {
+    let ho = o + h * hd
+    for i in 0..half {
+      let c = cosv[base + i]
+      let s = sinv[base + i]
+      let a = v[ho + i]
+      let b = v[ho + i + half]
+      v[ho + i] = a * c - b * s
+      v[ho + i + half] = a * s + b * c
+    }
+  }
+}
+
+# Attention for one token at position pos, all heads; writes heads * hd numbers.
+fn attend(qkv: [float], qo: int, kc: [float], vc: [float], pos: int, heads: int, kv_heads: int, hd: int, out: [float], oo: int, score: [float]) {
+  let group = heads // kv_heads
+  let kvd = kv_heads * hd
+  let scale = 1.0 / math.sqrt(hd)
+  for h in 0..heads {
+    let q0 = qo + h * hd
+    let k0 = (h // group) * hd
+    var best = -inf
+    for t in 0..pos + 1 {
+      let ko = t * kvd + k0
+      var s = 0.0
+      for i in 0..hd { s += qkv[q0 + i] * kc[ko + i] }
+      s *= scale
+      score[t] = s
+      if s > best { best = s }
+    }
+    var total = 0.0
+    for t in 0..pos + 1 {
+      let e = math.exp(score[t] - best)
+      score[t] = e
+      total += e
+    }
+    let ho = oo + h * hd
+    for i in 0..hd { out[ho + i] = 0.0 }
+    for t in 0..pos + 1 {
+      let p = score[t] / total
+      let vo = t * kvd + k0
+      for i in 0..hd { out[ho + i] += p * vc[vo + i] }
+    }
+  }
+}
+
+fn silu_mul(gu: [float], out: [float], n: int, ffn: int) {
+  for t in 0..n {
+    let g0 = t * 2 * ffn
+    for i in 0..ffn {
+      let g = gu[g0 + i]
+      out[t * ffn + i] = g / (1.0 + math.exp(-g)) * gu[g0 + ffn + i]
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# The model
+# ---------------------------------------------------------------------------
+
+class BigModel {
+  dim: int = 0
+  layers: int = 0
+  heads: int = 0
+  kv_heads: int = 0
+  hd: int = 0
+  ffn: int = 0
+  vocab: int = 0
+  eps: float = 0.000001
+  rope_base: float = 10000.0
+  ctx: int = 0
+  params: int = 0
+  emb = nil
+  head = nil
+  out_norm = nil
+  attn_norm = []
+  ffn_norm = []
+  qkv = []
+  qkv_bias = []
+  o = []
+  gu = []
+  down = []
+  kc = []
+  vc = []
+  cosv = nil
+  sinv = nil
+  pool = nil
+  floats = nil
+  bx = nil
+  bh = nil
+  bxs = nil
+  bq = nil
+  bo = nil
+  bg = nil
+  logits = nil
+  score = nil
+  pos: int = 0
+}
+
+fn meta_get(meta, key: str, fallback) {
+  if meta.has(key) { return meta.get(key) }
+  return fallback
+}
+
+# Builds a model from the bytes of a GGUF file.
+#   floats(n) and bytes(n) make blocks of numbers (shared between cores when a
+#   pool of workers is given, plain blocks otherwise).
+#   ctx is the most tokens a conversation can hold.
+fn big_load(file_bytes, ctx: int = 2048, pool = nil, floats = nil, bytes = nil, on_progress = nil) {
+  let g = gguf_parse(file_bytes)
+  let meta = g.meta
+  let arch = meta_get(meta, "general.architecture", "")
+  if arch != "qwen2" and arch != "llama" { throw Error("this model type ({arch}) is not supported; VeloGPT Big runs qwen2 models") }
+  var make_floats = floats
+  var make_bytes = bytes
+  if make_floats == nil { make_floats = fn(n) => Float64Array(n) }
+  if make_bytes == nil { make_bytes = fn(n) => Uint8Array(n) }
+  let m = BigModel()
+  m.dim = meta.get("{arch}.embedding_length")
+  m.layers = meta.get("{arch}.block_count")
+  m.heads = meta.get("{arch}.attention.head_count")
+  m.kv_heads = meta_get(meta, "{arch}.attention.head_count_kv", m.heads)
+  m.hd = m.dim // m.heads
+  m.ffn = meta.get("{arch}.feed_forward_length")
+  m.eps = meta_get(meta, "{arch}.attention.layer_norm_rms_epsilon", 0.000001)
+  m.rope_base = meta_get(meta, "{arch}.rope.freq_base", 10000.0)
+  m.ctx = min(ctx, meta_get(meta, "{arch}.context_length", ctx))
+  m.pool = pool
+  m.floats = make_floats
+  let ts = g.tensors
+  let tinfo = fn(name) {
+    if not ts.has(name) { throw Error("the model file has no tensor '{name}'") }
+    let t = ts.get(name)
+    return {name: t.name, dims: t.dims, kind: t.kind, offset: g.data + t.offset}
+  }
+  let new_mat = fn(rows, cols) {
+    let mt = Mat()
+    mt.rows = rows
+    mt.cols = cols
+    mt.w = make_bytes(rows * cols)
+    mt.sc = make_floats(rows * cols // 32)
+    return mt
+  }
+  let emb_info = tinfo("token_embd.weight")
+  m.vocab = emb_info.dims[1]
+  m.emb = new_mat(m.vocab, m.dim)
+  put_tensor(file_bytes, emb_info, m.emb, 0)
+  m.params = m.vocab * m.dim
+  if ts.has("output.weight") {
+    m.head = new_mat(m.vocab, m.dim)
+    put_tensor(file_bytes, tinfo("output.weight"), m.head, 0)
+    m.params += m.vocab * m.dim
+  } else {
+    m.head = m.emb
+  }
+  m.out_norm = get_vector(file_bytes, tinfo("output_norm.weight"))
+  let kvd = m.kv_heads * m.hd
+  for l in 0..m.layers {
+    let p = "blk.{l}."
+    m.attn_norm.push(get_vector(file_bytes, tinfo(p + "attn_norm.weight")))
+    m.ffn_norm.push(get_vector(file_bytes, tinfo(p + "ffn_norm.weight")))
+    let qkv = new_mat(m.dim + 2 * kvd, m.dim)
+    put_tensor(file_bytes, tinfo(p + "attn_q.weight"), qkv, 0)
+    put_tensor(file_bytes, tinfo(p + "attn_k.weight"), qkv, m.dim)
+    put_tensor(file_bytes, tinfo(p + "attn_v.weight"), qkv, m.dim + kvd)
+    m.qkv.push(qkv)
+    let bias = Float64Array(m.dim + 2 * kvd)
+    var names = ["attn_q.bias", "attn_k.bias", "attn_v.bias"]
+    var starts = [0, m.dim, m.dim + kvd]
+    for i in 0..3 {
+      if ts.has(p + names[i]) {
+        let b = get_vector(file_bytes, tinfo(p + names[i]))
+        for j in 0..len(b) { bias[starts[i] + j] = b[j] }
+      }
+    }
+    m.qkv_bias.push(bias)
+    let o = new_mat(m.dim, m.dim)
+    put_tensor(file_bytes, tinfo(p + "attn_output.weight"), o, 0)
+    m.o.push(o)
+    let gu = new_mat(2 * m.ffn, m.dim)
+    put_tensor(file_bytes, tinfo(p + "ffn_gate.weight"), gu, 0)
+    put_tensor(file_bytes, tinfo(p + "ffn_up.weight"), gu, m.ffn)
+    m.gu.push(gu)
+    let down = new_mat(m.dim, m.ffn)
+    put_tensor(file_bytes, tinfo(p + "ffn_down.weight"), down, 0)
+    m.down.push(down)
+    m.params += (m.dim + 2 * kvd) * m.dim + m.dim * m.dim + 3 * m.ffn * m.dim + 2 * m.dim
+    m.kc.push(Float64Array(m.ctx * kvd))
+    m.vc.push(Float64Array(m.ctx * kvd))
+    if on_progress != nil { on_progress(l + 1, m.layers) }
+  }
+  m.params += m.dim
+  # rotary tables
+  let half = m.hd // 2
+  m.cosv = Float64Array(m.ctx * half)
+  m.sinv = Float64Array(m.ctx * half)
+  for pos in 0..m.ctx {
+    for i in 0..half {
+      let a = pos / m.rope_base ** (2.0 * i / m.hd)
+      m.cosv[pos * half + i] = math.cos(a)
+      m.sinv[pos * half + i] = math.sin(a)
+    }
+  }
+  # work space
+  m.bx = make_floats(CHUNK * m.dim)
+  m.bh = make_floats(CHUNK * max(m.dim, m.ffn))
+  m.bxs = make_floats(CHUNK * (max(m.dim, m.ffn) // 32))
+  m.bq = make_floats(CHUNK * (m.dim + 2 * kvd))
+  m.bo = make_floats(CHUNK * m.dim)
+  m.bg = make_floats(CHUNK * 2 * m.ffn)
+  m.logits = make_floats(m.vocab)
+  m.score = Float64Array(m.ctx)
+  m.pos = 0
+  return m
+}
+
+# out = W x for n inputs, on every core when there is a pool.
+async fn big_matmul(m: BigModel, mt: Mat, x, n: int, out) {
+  block_sums(x, m.bxs, n, mt.cols)
+  if m.pool != nil and mt.rows * n >= 256 {
+    await m.pool.ranges(0, mt.rows, mm_rows, mt.w, mt.sc, x, m.bxs, out, mt.cols, mt.rows, n)
+  } else {
+    mm_rows(0, mt.rows, mt.w, mt.sc, x, m.bxs, out, mt.cols, mt.rows, n)
+  }
+}
+
+# Runs tokens ids (at most CHUNK) at the next positions of the conversation.
+# With want_logits, m.logits gets the scores of the next token after the last.
+async fn big_forward(m: BigModel, ids: list, want_logits: bool = true) {
+  let n = len(ids)
+  if n == 0 or n > CHUNK { throw Error("big_forward takes 1 to {CHUNK} tokens") }
+  if m.pos + n > m.ctx { throw Error("the conversation is too long ({m.ctx} tokens); start a new one") }
+  let dim = m.dim
+  let kvd = m.kv_heads * m.hd
+  let qw = dim + 2 * kvd
+  let x = m.bx
+  for t in 0..n { mat_row(m.emb.w, m.emb.sc, ids[t], dim, x, t * dim) }
+  for l in 0..m.layers {
+    rms_norm(x, m.attn_norm[l], m.bh, n, dim, m.eps)
+    await big_matmul(m, m.qkv[l], m.bh, n, m.bq)
+    let bias = m.qkv_bias[l]
+    let kc = m.kc[l]
+    let vc = m.vc[l]
+    for t in 0..n {
+      let o = t * qw
+      for i in 0..qw { m.bq[o + i] += bias[i] }
+      rope(m.bq, o, m.heads, m.hd, m.pos + t, m.cosv, m.sinv)
+      rope(m.bq, o + dim, m.kv_heads, m.hd, m.pos + t, m.cosv, m.sinv)
+      let c = (m.pos + t) * kvd
+      for i in 0..kvd {
+        kc[c + i] = m.bq[o + dim + i]
+        vc[c + i] = m.bq[o + dim + kvd + i]
+      }
+    }
+    for t in 0..n { attend(m.bq, t * qw, kc, vc, m.pos + t, m.heads, m.kv_heads, m.hd, m.bh, t * dim, m.score) }
+    await big_matmul(m, m.o[l], m.bh, n, m.bo)
+    for i in 0..n * dim { x[i] += m.bo[i] }
+    rms_norm(x, m.ffn_norm[l], m.bh, n, dim, m.eps)
+    await big_matmul(m, m.gu[l], m.bh, n, m.bg)
+    silu_mul(m.bg, m.bh, n, m.ffn)
+    await big_matmul(m, m.down[l], m.bh, n, m.bo)
+    for i in 0..n * dim { x[i] += m.bo[i] }
+  }
+  m.pos += n
+  if want_logits {
+    let last = m.bx
+    for i in 0..dim { m.bo[i] = last[(n - 1) * dim + i] }
+    rms_norm(m.bo, m.out_norm, m.bh, 1, dim, m.eps)
+    await big_matmul(m, m.head, m.bh, 1, m.logits)
+  }
+}
+
+# Feeds a whole list of tokens, CHUNK at a time.
+async fn big_feed(m: BigModel, ids: list, want_logits: bool = true) {
+  var i = 0
+  while i < len(ids) {
+    let part = ids[i:min(i + CHUNK, len(ids))]
+    i += len(part)
+    await big_forward(m, part, want_logits and i >= len(ids))
+  }
+}
+
+fn big_reset(m: BigModel) { m.pos = 0 }
+
+# ---------------------------------------------------------------------------
+# The tokenizer: byte-level byte-pair encoding, as in GPT-2 and Qwen
+# ---------------------------------------------------------------------------
+
+# Qwen2 splits text into words, single digits, punctuation runs and spaces
+# before joining bytes into pieces.
+let QWEN_SPLIT = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+class BigTokenizer {
+  pieces = []
+  ids = nil
+  ranks = nil
+  specials = []
+  byte_char = []
+  char_byte = nil
+  cache = nil
+  eos = []
+  im_start: int = -1
+  im_end: int = -1
+  split = nil
+  utf8 = nil
+}
+
+fn byte_chars() -> list {
+  # every byte gets a printable character, like GPT-2 does
+  var bs = []
+  for b in 33..127 { bs.push(b) }
+  for b in 161..173 { bs.push(b) }
+  for b in 174..256 { bs.push(b) }
+  var chars = ["" for _ in 0..256]
+  for b in bs { chars[b] = String.fromCharCode(b) }
+  var extra = 0
+  for b in 0..256 {
+    if not (b in bs) {
+      chars[b] = String.fromCharCode(256 + extra)
+      extra += 1
+    }
+  }
+  return chars
+}
+
+# pieces: the text of every token; merges: "a b" pairs in order; kinds: token
+# types (3 = control, 4 = user defined, both kept whole).
+fn big_tokenizer(pieces: list, merges: list, kinds: list) -> BigTokenizer {
+  let tk = BigTokenizer()
+  tk.pieces = pieces
+  tk.ids = Map()
+  for i in 0..len(pieces) { tk.ids.set(pieces[i], i) }
+  tk.ranks = Map()
+  for i in 0..len(merges) { tk.ranks.set(merges[i], i) }
+  tk.byte_char = byte_chars()
+  tk.char_byte = Map()
+  for b in 0..256 { tk.char_byte.set(tk.byte_char[b], b) }
+  tk.cache = Map()
+  var specials = []
+  for i in 0..len(pieces) {
+    if i < len(kinds) and (kinds[i] == 3 or kinds[i] == 4) and len(pieces[i]) > 0 { specials.push(pieces[i]) }
+  }
+  specials.sort(fn(a, b) => len(b) - len(a))
+  tk.specials = specials
+  tk.im_start = tk.ids.get("<|im_start|>") ?? -1
+  tk.im_end = tk.ids.get("<|im_end|>") ?? -1
+  for name in ["<|im_end|>", "<|endoftext|>"] {
+    if tk.ids.has(name) { tk.eos.push(tk.ids.get(name)) }
+  }
+  tk.split = RegExp(QWEN_SPLIT, "gu")
+  tk.utf8 = TextEncoder()
+  return tk
+}
+
+fn big_tokenizer_from_gguf(meta) -> BigTokenizer {
+  let model = meta_get(meta, "tokenizer.ggml.model", "")
+  if model != "gpt2" { throw Error("tokenizer '{model}' is not supported (VeloGPT Big reads byte-level BPE)") }
+  let tk = big_tokenizer(meta.get("tokenizer.ggml.tokens"), meta_get(meta, "tokenizer.ggml.merges", []), meta_get(meta, "tokenizer.ggml.token_type", []))
+  if meta.has("tokenizer.ggml.eos_token_id") {
+    let e = meta.get("tokenizer.ggml.eos_token_id")
+    if not (e in tk.eos) { tk.eos.push(e) }
+  }
+  return tk
+}
+
+# Joins the characters of one word into pieces, lowest-ranked pair first.
+fn bpe_word(tk: BigTokenizer, word: str) -> list {
+  if tk.cache.has(word) { return tk.cache.get(word) }
+  var parts = []
+  for i in 0..len(word) { parts.push(word[i]) }
+  while len(parts) > 1 {
+    var best = -1
+    var best_rank = 1000000000
+    for i in 0..len(parts) - 1 {
+      let r = tk.ranks.get(parts[i] + " " + parts[i + 1])
+      if r != nil and r < best_rank {
+        best_rank = r
+        best = i
+      }
+    }
+    if best < 0 { break }
+    let a = parts[best]
+    let b = parts[best + 1]
+    var merged = []
+    var i = 0
+    while i < len(parts) {
+      if i < len(parts) - 1 and parts[i] == a and parts[i + 1] == b {
+        merged.push(a + b)
+        i += 2
+      } else {
+        merged.push(parts[i])
+        i += 1
+      }
+    }
+    parts = merged
+  }
+  var ids = []
+  for p in parts {
+    let id = tk.ids.get(p)
+    if id != nil {
+      ids.push(id)
+    } else {
+      # a piece missing from the vocabulary: fall back to single bytes
+      for i in 0..len(p) {
+        let one = tk.ids.get(p[i])
+        if one != nil { ids.push(one) }
+      }
+    }
+  }
+  if tk.cache.size < 50000 { tk.cache.set(word, ids) }
+  return ids
+}
+
+fn encode_plain(tk: BigTokenizer, text: str, out: list) {
+  let re = tk.split
+  re.lastIndex = 0
+  var mt = re.exec(text)
+  while mt != nil {
+    let piece = mt[0]
+    if len(piece) == 0 {
+      re.lastIndex += 1
+    } else {
+      let bytes = tk.utf8.encode(piece)
+      var word = ""
+      for i in 0..bytes.length { word += tk.byte_char[bytes[i]] }
+      for id in bpe_word(tk, word) { out.push(id) }
+    }
+    mt = re.exec(text)
+  }
+}
+
+# Text to token numbers. Special tokens like <|im_start|> are kept whole.
+fn big_encode(tk: BigTokenizer, text: str) -> list {
+  var out = []
+  var rest = text
+  while len(rest) > 0 {
+    var at = -1
+    var which = ""
+    for s in tk.specials {
+      let i = rest.indexOf(s)
+      if i >= 0 and (at < 0 or i < at) {
+        at = i
+        which = s
+      }
+    }
+    if at < 0 {
+      encode_plain(tk, rest, out)
+      break
+    }
+    if at > 0 { encode_plain(tk, rest[:at], out) }
+    out.push(tk.ids.get(which))
+    rest = rest[at + len(which):]
+  }
+  return out
+}
+
+# Token numbers to bytes (the pieces store bytes as characters).
+fn big_bytes(tk: BigTokenizer, ids: list) -> list {
+  var bytes = []
+  for id in ids {
+    let p = tk.pieces[id]
+    for i in 0..len(p) {
+      let b = tk.char_byte.get(p[i])
+      if b != nil { bytes.push(b) }
+    }
+  }
+  return bytes
+}
+
+fn big_decode(tk: BigTokenizer, ids: list) -> str = TextDecoder("utf-8").decode(Uint8Array.from(big_bytes(tk, ids)))
+
+# ---------------------------------------------------------------------------
+# Choosing the next token
+# ---------------------------------------------------------------------------
+
+class BigSampler {
+  temperature: float = 0.7
+  top_k: int = 20
+  top_p: float = 0.8
+  repeat: float = 1.05
+  rng = nil
+}
+
+fn pick_token(logits: [float], vocab: int, seen, s: BigSampler) -> int {
+  if s.repeat != 1.0 {
+    for id in seen {
+      let l = logits[id]
+      logits[id] = if l > 0.0 { l / s.repeat } else { l * s.repeat }
+    }
+  }
+  if s.temperature <= 0.0 {
+    var best = 0
+    for i in 1..vocab {
+      if logits[i] > logits[best] { best = i }
+    }
+    return best
+  }
+  var k = s.top_k
+  if k <= 0 or k > vocab { k = min(vocab, 64) }
+  # the k highest scores, kept sorted from high to low
+  var top_v: [float] = [-inf for _ in 0..k]
+  var top_i: [int] = [0 for _ in 0..k]
+  for i in 0..vocab {
+    let v = logits[i]
+    if v > top_v[k - 1] {
+      var j = k - 1
+      while j > 0 and top_v[j - 1] < v {
+        top_v[j] = top_v[j - 1]
+        top_i[j] = top_i[j - 1]
+        j -= 1
+      }
+      top_v[j] = v
+      top_i[j] = i
+    }
+  }
+  var probs: [float] = [0.0 for _ in 0..k]
+  var total = 0.0
+  for j in 0..k {
+    probs[j] = math.exp((top_v[j] - top_v[0]) / s.temperature)
+    total += probs[j]
+  }
+  var keep = k
+  var acc = 0.0
+  for j in 0..k {
+    acc += probs[j] / total
+    if acc >= s.top_p {
+      keep = j + 1
+      break
+    }
+  }
+  var kept = 0.0
+  for j in 0..keep { kept += probs[j] }
+  var r = s.rng.float() * kept
+  for j in 0..keep {
+    r -= probs[j]
+    if r <= 0.0 { return top_i[j] }
+  }
+  return top_i[keep - 1]
+}
+
+# ---------------------------------------------------------------------------
+# Chat: Qwen's message format, with the key/value cache kept between messages
+# ---------------------------------------------------------------------------
+
+class BigChat {
+  model = nil
+  tok = nil
+  system: str = ""
+  sampler = nil
+  seen = nil
+  open_turn: bool = false
+  turns: int = 0
+}
+
+fn big_chat(model: BigModel, tok: BigTokenizer, seed: int = 0, system: str = "") -> BigChat {
+  let c = BigChat()
+  c.model = model
+  c.tok = tok
+  c.system = if system == "" { BIG_SYSTEM } else { system }
+  c.sampler = BigSampler()
+  var sd = seed
+  if sd == 0 { sd = floor(rand() * 2000000000) + 1 }
+  c.sampler.rng = BigRng(sd)
+  c.seen = Set()
+  return c
+}
+
+fn big_chat_reset(c: BigChat) {
+  big_reset(c.model)
+  c.seen = Set()
+  c.open_turn = false
+  c.turns = 0
+}
+
+# Answers one message. on_text(piece) gets the answer as it is written.
+async fn big_ask(c: BigChat, text: str, max_tokens: int = 400, on_text = nil) -> str {
+  let m = c.model
+  let tk = c.tok
+  var prompt = ""
+  if c.turns == 0 {
+    prompt = "<|im_start|>system\n{c.system}<|im_end|>\n"
+  } else if c.open_turn {
+    prompt = "<|im_end|>\n"
+  }
+  prompt += "<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
+  var ids = big_encode(tk, prompt)
+  if m.pos + len(ids) + 8 > m.ctx {
+    # no room left: start again with only this message
+    big_chat_reset(c)
+    ids = big_encode(tk, "<|im_start|>system\n{c.system}<|im_end|>\n<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n")
+  }
+  for id in ids { c.seen.add(id) }
+  await big_feed(m, ids, true)
+  c.turns += 1
+  c.open_turn = true
+  var out = []
+  var pending = []
+  let dec = TextDecoder("utf-8")
+  var answer = ""
+  for _ in 0..max_tokens {
+    let next = pick_token(m.logits, m.vocab, c.seen, c.sampler)
+    if next in tk.eos {
+      c.open_turn = true
+      break
+    }
+    out.push(next)
+    c.seen.add(next)
+    let piece = dec.decode(Uint8Array.from(big_bytes(tk, [next])), {stream: true})
+    answer += piece
+    if on_text != nil and len(piece) > 0 { on_text(piece) }
+    if m.pos + 1 >= m.ctx { break }
+    await big_forward(m, [next], true)
+  }
+  let tail = dec.decode()
+  answer += tail
+  if on_text != nil and len(tail) > 0 { on_text(tail) }
+  return answer.trim()
+}
+
+# ===========================================================================
+# COMMANDS (terminal only). The web page uses everything above this line.
+# ===========================================================================
+
+use js "node:fs" as nodefs
+use parallel
+use time
+
+let BIG_USAGE = """VeloGPT Big {BIG_VERSION} - a large language model run by VelloScript code
+
+Model: {BIG_MODEL_NAME}, 494 million parameters, English and Portuguese
+(and about 27 other languages). Apache 2.0, by the Qwen team (Alibaba Cloud).
+
+Usage:
+  velo run --release velogpt-big.velo download
+      downloads the model (676 MB) to {BIG_MODEL_FILE}
+  velo run --release velogpt-big.velo chat [options]
+      talk with the model; type /new to start over and /quit to leave
+  velo run --release velogpt-big.velo ask "your question" [options]
+      answer one question and quit
+  velo run --release velogpt-big.velo info [--model FILE]
+  velo run --release velogpt-big.velo test
+      checks the GGUF reader, the tokenizer and the math with a tiny model
+
+Options:
+  --model FILE        GGUF model file (default {BIG_MODEL_FILE})
+  --threads N         CPU cores to use (default: all)
+  --tokens N          longest answer, in tokens (default 400)
+  --temperature X     0 always picks the most likely token (default 0.7)
+  --top-p X           (default 0.8)
+  --top-k N           (default 20)
+  --seed N            random seed (default: different every run)
+  --context N         most tokens a conversation can hold (default 2048)
+  --system TEXT       instructions for the assistant
+  --say "A|B"         with chat: answer these messages, separated by |, and quit
+"""
+
+fn big_opts(args: list, defaults) {
+  var opts = copy(defaults)
+  var free = []
+  var i = 0
+  while i < len(args) {
+    let a = args[i]
+    if a.starts_with("--") {
+      let key = a[2:]
+      if not (key in opts) { throw Error("unknown option '--{key}'. Run 'velo run velogpt-big.velo help' to see the options.") }
+      if i + 1 >= len(args) { throw Error("option '--{key}' needs a value") }
+      opts[key] = args[i + 1]
+      i += 2
+    } else {
+      free.push(a)
+      i += 1
+    }
+  }
+  opts["_free"] = free
+  return opts
+}
+
+fn read_file_bytes(file: str) {
+  if not nodefs.existsSync(file) {
+    throw Error("model file not found: {file}\nDownload it with: velo run --release velogpt-big.velo download")
+  }
+  return nodefs.readFileSync(file)
+}
+
+async fn open_model(o) {
+  let threads = if o.threads == "" { parallel.cpus() } else { int(o.threads) }
+  let t0 = time.now()
+  print("Loading {o.model} ...")
+  let bytes = read_file_bytes(o.model)
+  var pool = nil
+  var floats = nil
+  var blocks = nil
+  if threads > 1 {
+    pool = parallel.pool(threads)
+    floats = fn(n) => parallel.floats(n)
+    blocks = fn(n) => parallel.bytes(n)
+  }
+  let g = gguf_parse(bytes)
+  let tok = big_tokenizer_from_gguf(g.meta)
+  let model = big_load(bytes, int(o.context), pool, floats, blocks)
+  print("Ready in {(time.now() - t0) / 1000.0:.1f} s: {model.params / 1000000.0:.0f} million parameters, {model.layers} layers, {threads} cores.")
+  return {model: model, tok: tok, pool: pool}
+}
+
+fn sampler_from(c: BigChat, o) {
+  c.sampler.temperature = float(o.temperature)
+  c.sampler.top_p = float(o["top-p"])
+  c.sampler.top_k = int(o["top-k"])
+}
+
+let BIG_DEFAULTS = {model: BIG_MODEL_FILE, threads: "", tokens: "400", temperature: "0.7", "top-p": "0.8", "top-k": "20", seed: "0", context: "2048", system: "", say: ""}
+
+async fn answer_one(c: BigChat, text: str, o) {
+  print("You: {text}")
+  print("VeloGPT: ", end: "")
+  let t0 = time.now()
+  let start = c.model.pos
+  var count = 0
+  let reply = await big_ask(c, text, int(o.tokens), fn(piece) {
+    count += 1
+    print(piece, end: "")
+  })
+  let secs = (time.now() - t0) / 1000.0
+  print("")
+  print("({count} tokens in {secs:.1f} s, {count / max(secs, 0.001):.1f} tokens/s)")
+  print("")
+  return reply
+}
+
+async fn cmd_big_chat(args: list) {
+  let o = big_opts(args, BIG_DEFAULTS)
+  let s = await open_model(o)
+  let c = big_chat(s.model, s.tok, int(o.seed), o.system)
+  sampler_from(c, o)
+  if o.say != "" {
+    for text in o.say.split("|") { await answer_one(c, text.trim(), o) }
+  } else {
+    print("Type a message (in English or Portuguese). /new starts over, /quit leaves.")
+    loop {
+      let line = input("You: ")
+      if line == nil { break }
+      let text = line.trim()
+      if text == "/quit" or text == "/sair" { break }
+      if text == "/new" or text == "/novo" {
+        big_chat_reset(c)
+        print("(new conversation)")
+        continue
+      }
+      if text == "" { continue }
+      print("VeloGPT: ", end: "")
+      let reply = await big_ask(c, text, int(o.tokens), fn(piece) { print(piece, end: "") })
+      print("")
+    }
+  }
+  if s.pool != nil { s.pool.close() }
+}
+
+async fn cmd_big_ask(args: list) {
+  let o = big_opts(args, BIG_DEFAULTS)
+  let question = join(o["_free"], " ")
+  if question == "" { throw Error("write the question after 'ask', for example: velo run --release velogpt-big.velo ask \"What is gravity?\"") }
+  let s = await open_model(o)
+  let c = big_chat(s.model, s.tok, int(o.seed), o.system)
+  sampler_from(c, o)
+  await answer_one(c, question, o)
+  if s.pool != nil { s.pool.close() }
+}
+
+fn cmd_big_info(args: list) {
+  let o = big_opts(args, BIG_DEFAULTS)
+  let bytes = read_file_bytes(o.model)
+  let g = gguf_parse(bytes)
+  let meta = g.meta
+  let arch = meta_get(meta, "general.architecture", "?")
+  print("File: {o.model} ({bytes.length / 1048576.0:.0f} MB), GGUF version {g.version}")
+  print("Name: {meta_get(meta, "general.name", "?")}")
+  print("Architecture: {arch}, {meta_get(meta, "{arch}.block_count", "?")} layers, width {meta_get(meta, "{arch}.embedding_length", "?")}, {meta_get(meta, "{arch}.attention.head_count", "?")} heads ({meta_get(meta, "{arch}.attention.head_count_kv", "?")} for keys and values)")
+  print("Context: {meta_get(meta, "{arch}.context_length", "?")} tokens; vocabulary: {len(meta_get(meta, "tokenizer.ggml.tokens", []))} pieces")
+  var kinds = Map()
+  for t in g.tensors.values() { kinds.set(t.kind, (kinds.get(t.kind) ?? 0) + 1) }
+  var parts = []
+  for k in kinds.keys() { parts.push("type {k}: {kinds.get(k)}") }
+  print("Tensors: {g.tensors.size} ({join(parts, ", ")})")
+}
+
+async fn cmd_big_download(args: list) {
+  let o = big_opts(args, {model: BIG_MODEL_FILE, url: BIG_MODEL_URL})
+  let file = o.model
+  if nodefs.existsSync(file) {
+    print("Already downloaded: {file}")
+    return nil
+  }
+  let parts = file.split("/")
+  if len(parts) > 1 { nodefs.mkdirSync(join(parts[:-1], "/"), {recursive: true}) }
+  print("Downloading {BIG_MODEL_NAME} from {o.url}")
+  let res = await fetch(o.url)
+  if not res.ok { throw Error("download failed: HTTP {res.status}") }
+  let total = int(res.headers.get("content-length") ?? "0")
+  let reader = res.body.getReader()
+  let fd = nodefs.openSync(file + ".part", "w")
+  var got = 0
+  var shown = -1
+  loop {
+    let r = await reader.read()
+    if r.done { break }
+    nodefs.writeSync(fd, r.value)
+    got += r.value.length
+    let pct = if total > 0 { floor(got * 100 / total) } else { 0 }
+    if pct != shown {
+      shown = pct
+      print("\r  {got / 1048576.0:.0f} MB of {total / 1048576.0:.0f} MB ({pct}%)", end: "")
+    }
+  }
+  nodefs.closeSync(fd)
+  nodefs.renameSync(file + ".part", file)
+  print("")
+  print("Saved {file}. Now try: velo run --release velogpt-big.velo chat")
+}
+
+# ----- test: a tiny model written to a GGUF file in memory --------------------
+
+class GgufWriter {
+  parts = []
+  size: int = 0
+}
+fn gw_bytes(gw: GgufWriter, b) {
+  gw.parts.push(b)
+  gw.size += b.length
+}
+fn gw_u32(gw: GgufWriter, v: int) {
+  let b = Uint8Array(4)
+  DataView(b.buffer).setUint32(0, v, true)
+  gw_bytes(gw, b)
+}
+fn gw_u64(gw: GgufWriter, v: int) {
+  let b = Uint8Array(8)
+  let d = DataView(b.buffer)
+  d.setUint32(0, v % 4294967296, true)
+  d.setUint32(4, floor(v / 4294967296), true)
+  gw_bytes(gw, b)
+}
+fn gw_f32(gw: GgufWriter, v: float) {
+  let b = Uint8Array(4)
+  DataView(b.buffer).setFloat32(0, v, true)
+  gw_bytes(gw, b)
+}
+fn gw_str(gw: GgufWriter, s: str) {
+  let b = TextEncoder().encode(s)
+  gw_u64(gw, b.length)
+  gw_bytes(gw, b)
+}
+fn gw_join(gw: GgufWriter) {
+  let out = Uint8Array(gw.size)
+  var at = 0
+  for p in gw.parts {
+    out.set(p, at)
+    at += p.length
+  }
+  return out
+}
+
+# Writes a GGUF file with the given metadata (key -> [type, value]) and tensors
+# ({name, dims, data: list of numbers}); matrices are stored as Q8_0.
+fn write_test_gguf(meta: list, tensors: list) {
+  let gw = GgufWriter()
+  gw_u32(gw, 1179993927)
+  gw_u32(gw, 3)
+  gw_u64(gw, len(tensors))
+  gw_u64(gw, len(meta))
+  for kv in meta {
+    gw_str(gw, kv[0])
+    let kind = kv[1]
+    gw_u32(gw, kind)
+    if kind == 4 { gw_u32(gw, kv[2]) }
+    if kind == 6 { gw_f32(gw, kv[2]) }
+    if kind == 8 { gw_str(gw, kv[2]) }
+    if kind == 9 {
+      let item = kv[2]
+      gw_u32(gw, item)
+      gw_u64(gw, len(kv[3]))
+      for v in kv[3] {
+        if item == 8 { gw_str(gw, v) }
+        if item == 5 or item == 4 { gw_u32(gw, v) }
+      }
+    }
+  }
+  # tensor data, each piece aligned to 32 bytes
+  var blobs = []
+  var offset = 0
+  for t in tensors {
+    var blob = nil
+    var kind = GGUF_F32
+    if len(t.dims) == 2 {
+      kind = GGUF_Q8_0
+      let nblk = len(t.data) // 32
+      blob = Uint8Array(nblk * 34)
+      let d = DataView(blob.buffer)
+      for b in 0..nblk {
+        var amax = 0.0
+        for j in 0..32 { amax = max(amax, abs(t.data[b * 32 + j])) }
+        let h = float_to_half(amax / 127.0)
+        let scale = half_to_float(h)
+        d.setUint16(b * 34, h, true)
+        for j in 0..32 {
+          var q = 0
+          if scale > 0.0 { q = min(127, max(-128, round(t.data[b * 32 + j] / scale))) }
+          d.setInt8(b * 34 + 2 + j, q)
+        }
+      }
+    } else {
+      blob = Uint8Array(len(t.data) * 4)
+      let d = DataView(blob.buffer)
+      for i in 0..len(t.data) { d.setFloat32(i * 4, t.data[i], true) }
+    }
+    gw_str(gw, t.name)
+    gw_u32(gw, len(t.dims))
+    for dm in t.dims { gw_u64(gw, dm) }
+    gw_u32(gw, kind)
+    gw_u64(gw, offset)
+    blobs.push(blob)
+    offset += ((blob.length + 31) // 32) * 32
+  }
+  let pad = (32 - gw.size % 32) % 32
+  if pad > 0 { gw_bytes(gw, Uint8Array(pad)) }
+  for b in blobs {
+    gw_bytes(gw, b)
+    let p = (32 - b.length % 32) % 32
+    if p > 0 { gw_bytes(gw, Uint8Array(p)) }
+  }
+  return gw_join(gw)
+}
+
+# The same transformer written in the plainest way, with the 8-bit weights
+# turned back into numbers, to check the fast code against it.
+fn slow_dequant(m: Mat) -> list {
+  var out = [0.0 for _ in 0..m.rows * m.cols]
+  for r in 0..m.rows { mat_row(m.w, m.sc, r, m.cols, out, r * m.cols) }
+  return out
+}
+
+fn slow_logits(m: BigModel, ids: list) -> list {
+  let dim = m.dim
+  let kvd = m.kv_heads * m.hd
+  let mv = fn(w: list, rows: int, cols: int, x: list) -> list {
+    var y = [0.0 for _ in 0..rows]
+    for r in 0..rows {
+      var s = 0.0
+      for k in 0..cols { s += w[r * cols + k] * x[k] }
+      y[r] = s
+    }
+    return y
+  }
+  let norm = fn(x: list, g) -> list {
+    var ss = 0.0
+    for v in x { ss += v * v }
+    let k = 1.0 / math.sqrt(ss / len(x) + m.eps)
+    return [x[i] * k * g[i] for i in 0..len(x)]
+  }
+  let turn = fn(v: list, off: int, pos: int) {
+    let half = m.hd // 2
+    for i in 0..half {
+      let a = pos / m.rope_base ** (2.0 * i / m.hd)
+      let x0 = v[off + i]
+      let x1 = v[off + i + half]
+      v[off + i] = x0 * math.cos(a) - x1 * math.sin(a)
+      v[off + i + half] = x0 * math.sin(a) + x1 * math.cos(a)
+    }
+  }
+  let emb = slow_dequant(m.emb)
+  var keys = [[] for _ in 0..m.layers]
+  var vals = [[] for _ in 0..m.layers]
+  var last = []
+  for pos in 0..len(ids) {
+    var x = emb[ids[pos] * dim:(ids[pos] + 1) * dim]
+    for l in 0..m.layers {
+      let h = norm(x, m.attn_norm[l])
+      var qkv = mv(slow_dequant(m.qkv[l]), dim + 2 * kvd, dim, h)
+      for i in 0..len(qkv) { qkv[i] += m.qkv_bias[l][i] }
+      for hh in 0..m.heads { turn(qkv, hh * m.hd, pos) }
+      for hh in 0..m.kv_heads { turn(qkv, dim + hh * m.hd, pos) }
+      keys[l].push(qkv[dim:dim + kvd])
+      vals[l].push(qkv[dim + kvd:])
+      var att = [0.0 for _ in 0..dim]
+      for hh in 0..m.heads {
+        let kh = (hh // (m.heads // m.kv_heads)) * m.hd
+        var sc = []
+        for t in 0..pos + 1 {
+          var s = 0.0
+          for i in 0..m.hd { s += qkv[hh * m.hd + i] * keys[l][t][kh + i] }
+          sc.push(s / math.sqrt(m.hd))
+        }
+        let top = max(sc)
+        let ex = [math.exp(v - top) for v in sc]
+        let tot = sum(ex)
+        for t in 0..pos + 1 {
+          for i in 0..m.hd { att[hh * m.hd + i] += ex[t] / tot * vals[l][t][kh + i] }
+        }
+      }
+      let o = mv(slow_dequant(m.o[l]), dim, dim, att)
+      x = [x[i] + o[i] for i in 0..dim]
+      let h2 = norm(x, m.ffn_norm[l])
+      let gu = mv(slow_dequant(m.gu[l]), 2 * m.ffn, dim, h2)
+      let a = [gu[i] / (1.0 + math.exp(-gu[i])) * gu[m.ffn + i] for i in 0..m.ffn]
+      let d = mv(slow_dequant(m.down[l]), dim, m.ffn, a)
+      x = [x[i] + d[i] for i in 0..dim]
+    }
+    last = x
+  }
+  return mv(slow_dequant(m.head), m.vocab, dim, norm(last, m.out_norm))
+}
+
+async fn cmd_big_test() {
+  var failed = 0
+  let check = fn(name: str, ok: bool) {
+    print("  {if ok { "ok  " } else { "FAIL" }} {name}")
+    if not ok { failed += 1 }
+  }
+  print("VeloGPT Big tests")
+  # half-precision numbers
+  var half_ok = true
+  for v in [0.0, 1.0, -2.5, 0.000123, 65504.0, 0.33325195] {
+    if abs(half_to_float(float_to_half(v)) - v) > abs(v) * 0.001 + 0.0000001 { half_ok = false }
+  }
+  check("half-precision numbers", half_ok)
+  # a tiny vocabulary with byte pieces, merges and special tokens
+  let bc = byte_chars()
+  var pieces = [bc[b] for b in 0..256]
+  let merges = ["h e", "l l", "he ll", "hell o", "Ġ w", "Ġw o", "r l", "Ġwo rl", "Ġworl d", "Ã ©"]
+  for mg in merges { pieces.push(mg.replace(" ", "")) }
+  pieces.push("<|endoftext|>")
+  pieces.push("<|im_start|>")
+  pieces.push("<|im_end|>")
+  var kinds = [1 for _ in 0..len(pieces) - 3] + [3, 3, 3]
+  let tk = big_tokenizer(pieces, merges, kinds)
+  let ids = big_encode(tk, "hello world<|im_end|>é 42")
+  check("tokenizer joins pieces", tk.pieces[ids[0]] == "hello" and tk.pieces[ids[1]] == "Ġworld")
+  check("tokenizer keeps special tokens whole", ids[2] == tk.im_end)
+  check("tokenizer splits digits one by one", tk.pieces[ids[len(ids) - 2]] == "4" and tk.pieces[ids[len(ids) - 1]] == "2")
+  check("decode gives the text back", big_decode(tk, ids) == "hello world<|im_end|>é 42")
+  check("decode handles accents (UTF-8)", big_decode(tk, big_encode(tk, "ação São Paulo")) == "ação São Paulo")
+  # a tiny random model written as GGUF and read back
+  let rng = BigRng(7)
+  let rnd = fn(n: int, std: float) -> list = [(rng.float() * 2.0 - 1.0) * std for _ in 0..n]
+  let dim = 64
+  let ffn = 96
+  let vocab = len(pieces)
+  let heads = 4
+  let kvh = 2
+  let hd = dim // heads
+  var tensors = [{name: "token_embd.weight", dims: [dim, vocab], data: rnd(dim * vocab, 0.5)}]
+  tensors.push({name: "output_norm.weight", dims: [dim], data: [1.0 + v for v in rnd(dim, 0.1)]})
+  for l in 0..2 {
+    let p = "blk.{l}."
+    tensors.push({name: p + "attn_norm.weight", dims: [dim], data: [1.0 + v for v in rnd(dim, 0.1)]})
+    tensors.push({name: p + "ffn_norm.weight", dims: [dim], data: [1.0 + v for v in rnd(dim, 0.1)]})
+    tensors.push({name: p + "attn_q.weight", dims: [dim, dim], data: rnd(dim * dim, 0.2)})
+    tensors.push({name: p + "attn_k.weight", dims: [dim, kvh * hd], data: rnd(dim * kvh * hd, 0.2)})
+    tensors.push({name: p + "attn_v.weight", dims: [dim, kvh * hd], data: rnd(dim * kvh * hd, 0.2)})
+    tensors.push({name: p + "attn_q.bias", dims: [dim], data: rnd(dim, 0.1)})
+    tensors.push({name: p + "attn_k.bias", dims: [kvh * hd], data: rnd(kvh * hd, 0.1)})
+    tensors.push({name: p + "attn_v.bias", dims: [kvh * hd], data: rnd(kvh * hd, 0.1)})
+    tensors.push({name: p + "attn_output.weight", dims: [dim, dim], data: rnd(dim * dim, 0.2)})
+    tensors.push({name: p + "ffn_gate.weight", dims: [dim, ffn], data: rnd(dim * ffn, 0.2)})
+    tensors.push({name: p + "ffn_up.weight", dims: [dim, ffn], data: rnd(dim * ffn, 0.2)})
+    tensors.push({name: p + "ffn_down.weight", dims: [ffn, dim], data: rnd(dim * ffn, 0.2)})
+  }
+  let meta = [
+    ["general.architecture", 8, "qwen2"], ["general.name", 8, "tiny test"],
+    ["qwen2.embedding_length", 4, dim], ["qwen2.block_count", 4, 2],
+    ["qwen2.feed_forward_length", 4, ffn], ["qwen2.attention.head_count", 4, heads],
+    ["qwen2.attention.head_count_kv", 4, kvh], ["qwen2.context_length", 4, 128],
+    ["qwen2.rope.freq_base", 6, 1000000.0], ["qwen2.attention.layer_norm_rms_epsilon", 6, 0.000001],
+    ["tokenizer.ggml.model", 8, "gpt2"], ["tokenizer.ggml.tokens", 9, 8, pieces],
+    ["tokenizer.ggml.merges", 9, 8, merges], ["tokenizer.ggml.token_type", 9, 5, kinds]
+  ]
+  let file = write_test_gguf(meta, tensors)
+  let g = gguf_parse(file)
+  check("GGUF header and metadata", g.meta.get("qwen2.block_count") == 2 and g.tensors.size == len(tensors))
+  let tk2 = big_tokenizer_from_gguf(g.meta)
+  check("tokenizer read from GGUF", big_decode(tk2, big_encode(tk2, "hello world")) == "hello world")
+  let m = big_load(file, 64)
+  check("model shape", m.dim == dim and m.layers == 2 and m.vocab == vocab and m.kv_heads == kvh)
+  let prompt = [tk.ids.get("hello"), tk.ids.get("Ġworld"), 33, 70, 81, 12, 200, 5, 9, 14, 99, 101, 102, 103, 104, 105, 106, 107, 108, 2]
+  # all at once (two chunks), against the plain version
+  await big_feed(m, prompt, true)
+  let fast = [m.logits[i] for i in 0..vocab]
+  let slow = slow_logits(m, prompt)
+  var diff = 0.0
+  for i in 0..vocab { diff = max(diff, abs(fast[i] - slow[i])) }
+  check("fast transformer = plain transformer (diff {diff:.2e})", diff < 0.0001)
+  # one token at a time gives the same scores
+  big_reset(m)
+  for id in prompt { await big_forward(m, [id], true) }
+  var diff2 = 0.0
+  for i in 0..vocab { diff2 = max(diff2, abs(m.logits[i] - slow[i])) }
+  check("one token at a time = many at once (diff {diff2:.2e})", diff2 < 0.0001)
+  # the same on every core
+  let pool = parallel.pool(2)
+  let mp = big_load(file, 64, pool, fn(n) => parallel.floats(n), fn(n) => parallel.bytes(n))
+  await big_feed(mp, prompt, true)
+  var diff3 = 0.0
+  for i in 0..vocab { diff3 = max(diff3, abs(mp.logits[i] - slow[i])) }
+  check("parallel cores give the same scores (diff {diff3:.2e})", diff3 < 0.0001)
+  pool.close()
+  # sampling
+  let s = BigSampler()
+  s.rng = BigRng(3)
+  s.temperature = 0.0
+  let lg = Float64Array(10)
+  lg[7] = 5.0
+  check("temperature 0 picks the best token", pick_token(lg, 10, Set(), s) == 7)
+  s.temperature = 0.7
+  s.top_k = 3
+  var okp = true
+  for _ in 0..50 {
+    let lg2 = Float64Array([0.0, 1.0, 9.0, 8.5, 0.0, 8.0, 0.0, 0.0])
+    let t = pick_token(lg2, 8, Set(), s)
+    if not (t == 2 or t == 3 or t == 5) { okp = false }
+  }
+  check("top-k keeps only the best tokens", okp)
+  # a short chat answer comes out of the tiny model without errors
+  let c = big_chat(m, tk2, 5, "test")
+  big_chat_reset(c)
+  let reply = await big_ask(c, "hello", 5)
+  check("chat runs ({len(reply)} characters)", c.turns == 1)
+  if failed > 0 {
+    print("{failed} test(s) failed")
+    exit(1)
+  }
+  print("All tests passed.")
+}
+
+
+# ----- probe: numbers for checking against another implementation ------------
+# velo run --release velogpt-big.velo probe --file checks.json --out result.json
+# checks.json: {texts: [...], prompts: [...], tokens: N}
+async fn cmd_big_probe(args: list) {
+  let o = big_opts(args, {model: BIG_MODEL_FILE, threads: "", context: "2048", file: "", out: "probe.json", tokens: "24"})
+  let checks = JSON.parse(nodefs.readFileSync(o.file, "utf8"))
+  let s = await open_model(o)
+  let m = s.model
+  let tk = s.tok
+  var encoded = []
+  for t in checks.texts { encoded.push(big_encode(tk, t)) }
+  var runs = []
+  for p in checks.prompts {
+    big_reset(m)
+    let ids = big_encode(tk, p)
+    let t0 = time.now()
+    await big_feed(m, ids, true)
+    let t_prompt = time.now() - t0
+    var top = []
+    var order = [i for i in 0..m.vocab]
+    let lg = [m.logits[i] for i in 0..m.vocab]
+    order.sort(fn(a, b) => lg[b] - lg[a])
+    for i in 0..10 { top.push([order[i], lg[order[i]]]) }
+    var greedy = []
+    let t1 = time.now()
+    for _ in 0..int(o.tokens) {
+      var best = 0
+      for i in 1..m.vocab {
+        if m.logits[i] > m.logits[best] { best = i }
+      }
+      greedy.push(best)
+      if best in tk.eos { break }
+      await big_forward(m, [best], true)
+    }
+    let t_gen = time.now() - t1
+    runs.push({prompt: p, ids: ids, top: top, greedy: greedy, text: big_decode(tk, greedy), prompt_ms: t_prompt, gen_ms: t_gen})
+  }
+  nodefs.writeFileSync(o.out, JSON.stringify({encoded: encoded, runs: runs}, nil, 1))
+  print("wrote {o.out}")
+  if s.pool != nil { s.pool.close() }
+}
+
+async fn big_main() {
+  let args = argv
+  let cmd = if len(args) > 0 { args[0] } else { "help" }
+  let rest = args[1:]
+  if cmd == "chat" { await cmd_big_chat(rest) }
+  else if cmd == "ask" { await cmd_big_ask(rest) }
+  else if cmd == "download" { await cmd_big_download(rest) }
+  else if cmd == "info" { cmd_big_info(rest) }
+  else if cmd == "test" { await cmd_big_test() }
+  else if cmd == "probe" { await cmd_big_probe(rest) }
+  else { print(BIG_USAGE) }
+}
+
+await big_main()
