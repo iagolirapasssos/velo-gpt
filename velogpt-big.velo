@@ -471,6 +471,8 @@ class BigModel {
   logits = nil
   score = nil
   pos: int = 0
+  # called (and awaited) after each step, so a web page can draw in between
+  pause = nil
 }
 
 fn meta_get(meta, key: str, fallback) {
@@ -514,7 +516,8 @@ fn big_load(file_bytes, ctx: int = 2048, pool = nil, floats = nil, bytes = nil, 
     mt.rows = rows
     mt.cols = cols
     mt.w = make_bytes(rows * cols)
-    mt.sc = make_floats(rows * cols // 32)
+    # without shared memory the scales fit in 32-bit numbers (less memory)
+    mt.sc = if floats == nil { Float32Array(rows * cols // 32) } else { make_floats(rows * cols // 32) }
     return mt
   }
   let emb_info = tinfo("token_embd.weight")
@@ -525,7 +528,6 @@ fn big_load(file_bytes, ctx: int = 2048, pool = nil, floats = nil, bytes = nil, 
   if ts.has("output.weight") {
     m.head = new_mat(m.vocab, m.dim)
     put_tensor(file_bytes, tinfo("output.weight"), m.head, 0)
-    m.params += m.vocab * m.dim
   } else {
     m.head = m.emb
   }
@@ -644,6 +646,7 @@ async fn big_forward(m: BigModel, ids: list, want_logits: bool = true) {
     rms_norm(m.bo, m.out_norm, m.bh, 1, dim, m.eps)
     await big_matmul(m, m.head, m.bh, 1, m.logits)
   }
+  if m.pause != nil { await m.pause() }
 }
 
 # Feeds a whole list of tokens, CHUNK at a time.
@@ -926,6 +929,8 @@ class BigChat {
   seen = nil
   open_turn: bool = false
   turns: int = 0
+  # set to true to end the answer that is being written
+  stop: bool = false
 }
 
 fn big_chat(model: BigModel, tok: BigTokenizer, seed: int = 0, system: str = "") -> BigChat {
@@ -973,7 +978,9 @@ async fn big_ask(c: BigChat, text: str, max_tokens: int = 400, on_text = nil) ->
   var pending = []
   let dec = TextDecoder("utf-8")
   var answer = ""
+  c.stop = false
   for _ in 0..max_tokens {
+    if c.stop { break }
     let next = pick_token(m.logits, m.vocab, c.seen, c.sampler)
     if next in tk.eos {
       c.open_turn = true
@@ -1385,19 +1392,8 @@ fn slow_logits(m: BigModel, ids: list) -> list {
   return mv(slow_dequant(m.head), m.vocab, dim, norm(last, m.out_norm))
 }
 
-async fn cmd_big_test() {
-  var failed = 0
-  let check = fn(name: str, ok: bool) {
-    print("  {if ok { "ok  " } else { "FAIL" }} {name}")
-    if not ok { failed += 1 }
-  }
-  print("VeloGPT Big tests")
-  # half-precision numbers
-  var half_ok = true
-  for v in [0.0, 1.0, -2.5, 0.000123, 65504.0, 0.33325195] {
-    if abs(half_to_float(float_to_half(v)) - v) > abs(v) * 0.001 + 0.0000001 { half_ok = false }
-  }
-  check("half-precision numbers", half_ok)
+# A tiny random model (2 layers, width 64) and its tokenizer, as GGUF bytes.
+fn tiny_test_model() {
   # a tiny vocabulary with byte pieces, merges and special tokens
   let bc = byte_chars()
   var pieces = [bc[b] for b in 0..256]
@@ -1408,12 +1404,6 @@ async fn cmd_big_test() {
   pieces.push("<|im_end|>")
   var kinds = [1 for _ in 0..len(pieces) - 3] + [3, 3, 3]
   let tk = big_tokenizer(pieces, merges, kinds)
-  let ids = big_encode(tk, "hello world<|im_end|>é 42")
-  check("tokenizer joins pieces", tk.pieces[ids[0]] == "hello" and tk.pieces[ids[1]] == "Ġworld")
-  check("tokenizer keeps special tokens whole", ids[2] == tk.im_end)
-  check("tokenizer splits digits one by one", tk.pieces[ids[len(ids) - 2]] == "4" and tk.pieces[ids[len(ids) - 1]] == "2")
-  check("decode gives the text back", big_decode(tk, ids) == "hello world<|im_end|>é 42")
-  check("decode handles accents (UTF-8)", big_decode(tk, big_encode(tk, "ação São Paulo")) == "ação São Paulo")
   # a tiny random model written as GGUF and read back
   let rng = BigRng(7)
   let rnd = fn(n: int, std: float) -> list = [(rng.float() * 2.0 - 1.0) * std for _ in 0..n]
@@ -1449,9 +1439,38 @@ async fn cmd_big_test() {
     ["tokenizer.ggml.model", 8, "gpt2"], ["tokenizer.ggml.tokens", 9, 8, pieces],
     ["tokenizer.ggml.merges", 9, 8, merges], ["tokenizer.ggml.token_type", 9, 5, kinds]
   ]
-  let file = write_test_gguf(meta, tensors)
+  return {file: write_test_gguf(meta, tensors), tk: tk, pieces: pieces}
+}
+
+async fn cmd_big_test() {
+  var failed = 0
+  let check = fn(name: str, ok: bool) {
+    print("  {if ok { "ok  " } else { "FAIL" }} {name}")
+    if not ok { failed += 1 }
+  }
+  print("VeloGPT Big tests")
+  # half-precision numbers
+  var half_ok = true
+  for v in [0.0, 1.0, -2.5, 0.000123, 65504.0, 0.33325195] {
+    if abs(half_to_float(float_to_half(v)) - v) > abs(v) * 0.001 + 0.0000001 { half_ok = false }
+  }
+  check("half-precision numbers", half_ok)
+  let tiny = tiny_test_model()
+  let tk = tiny.tk
+  let pieces = tiny.pieces
+  let vocab = len(pieces)
+  let dim = 64
+  let kvh = 2
+  let tensors_count = 2 + 2 * 12
+  let ids = big_encode(tk, "hello world<|im_end|>é 42")
+  check("tokenizer joins pieces", tk.pieces[ids[0]] == "hello" and tk.pieces[ids[1]] == "Ġworld")
+  check("tokenizer keeps special tokens whole", ids[2] == tk.im_end)
+  check("tokenizer splits digits one by one", tk.pieces[ids[len(ids) - 2]] == "4" and tk.pieces[ids[len(ids) - 1]] == "2")
+  check("decode gives the text back", big_decode(tk, ids) == "hello world<|im_end|>é 42")
+  check("decode handles accents (UTF-8)", big_decode(tk, big_encode(tk, "ação São Paulo")) == "ação São Paulo")
+  let file = tiny.file
   let g = gguf_parse(file)
-  check("GGUF header and metadata", g.meta.get("qwen2.block_count") == 2 and g.tensors.size == len(tensors))
+  check("GGUF header and metadata", g.meta.get("qwen2.block_count") == 2 and g.tensors.size == tensors_count)
   let tk2 = big_tokenizer_from_gguf(g.meta)
   check("tokenizer read from GGUF", big_decode(tk2, big_encode(tk2, "hello world")) == "hello world")
   let m = big_load(file, 64)
@@ -1559,6 +1578,10 @@ async fn big_main() {
   else if cmd == "info" { cmd_big_info(rest) }
   else if cmd == "test" { await cmd_big_test() }
   else if cmd == "probe" { await cmd_big_probe(rest) }
+  else if cmd == "tiny" {
+    # writes the tiny test model, for testing the web page
+    nodefs.writeFileSync(if len(rest) > 0 { rest[0] } else { "tiny.gguf" }, tiny_test_model().file)
+  }
   else { print(BIG_USAGE) }
 }
 

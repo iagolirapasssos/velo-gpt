@@ -49,5 +49,20 @@ if velojs != "" {
   fs.copy(velojs, path.join(out, "velo.js"))
   print("  velo.js")
 }
+# the big model page: the model part of velogpt-big.velo and web/big.velo
+let big_full = fs.read("velogpt-big.velo")
+let big_cut = big_full.find(marker)
+if big_cut < 0 {
+  print("velogpt-big.velo has no COMMANDS section")
+  exit(1)
+}
+let big_program = big_full[:big_cut] + "\n\n# ----- page -----\n\n" + fs.read("web/big.velo")
+if "</script" in big_program.lower() {
+  print("The VelloScript code must not contain a closing script tag")
+  exit(1)
+}
+fs.write(path.join(out, "big.html"), fs.read("web/big.html").replace_all("/*VELOGPT_SOURCE*/", big_program))
+fs.write(path.join(out, "velogpt-big-web.velo"), big_program)
+print("  big.html ({len(big_program)} characters of VelloScript)")
 fs.write(path.join(out, ".nojekyll"), "")
 print("Web page written to {out}/index.html ({len(program)} characters of Velo)")

@@ -58,6 +58,20 @@ for run in velo["runs"]:
         f"  VeloGPT: {run['text']!r}\n  reference: {tok.decode(ref_greedy)!r}"
     )
 
+# The same 8-bit weights, turned back into numbers by transformers itself: the
+# scores must match almost exactly, which checks the math of VeloGPT Big.
+gguf = os.environ.get("BIG_GGUF")
+if gguf:
+    qmodel = AutoModelForCausalLM.from_pretrained(os.path.dirname(gguf), gguf_file=os.path.basename(gguf), torch_dtype=torch.float32)
+    qmodel.eval()
+    for i, run in enumerate(velo["runs"]):
+        with torch.no_grad():
+            logits = qmodel(torch.tensor([run["ids"]])).logits[0, -1]
+        diff = max(abs(float(logits[t]) - s) for t, s in run["top"])
+        if diff > 0.05:
+            bad += 1
+        lines.append(f"Prompt {i + 1} against the same 8-bit weights: largest score difference {diff:.5f}")
+
 report = "\n".join(lines)
 print(report)
 summary = os.environ.get("GITHUB_STEP_SUMMARY")

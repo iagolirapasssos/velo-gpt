@@ -1,0 +1,296 @@
+# The VeloGPT Big web page. tools/build-web.velo joins this file to the model
+# part of velogpt-big.velo, so big_load, big_chat, big_ask and the rest are here.
+use dom
+
+let TEXTS = {
+  en: {
+    loading: "Compiling the VelloScript program...",
+    tagline: "A large language model run by VelloScript code",
+    source: "Source", small_model: "Small models",
+    hero_title: "Ask anything, in English or Portuguese",
+    hero_text: "VeloGPT Big runs Qwen2.5 0.5B Instruct, an open model with 494 million parameters, in your browser. The file reader, the tokenizer, the transformer and the sampler are all VelloScript code; nothing is sent to a server.",
+    chip1: "494 million parameters", chip2: "8-bit weights", chip3: "English, Portuguese and more", chip4: "Runs on your computer",
+    load_title: "Download the model", load_text: "The model file has 676 MB. It is downloaded once from Hugging Face and kept by your browser for the next visits. It needs about 1.5 GB of memory, so a computer works better than a phone.",
+    load_go: "Download and start", load_cached: "Start (already downloaded)", load_forget: "Remove the saved copy",
+    dl: "Downloading: <got> MB of <total> MB (<pct>%)", reading: "Reading the saved copy...", building: "Preparing the model...",
+    ready: "Ready: <p> million parameters. Each answer is written one piece at a time on one core of your computer.",
+    error: "Could not start the model: <e>", forgot: "The saved copy was removed.",
+    chat_title: "Chat", chat_hello: "Hi! I am VeloGPT Big. Ask me anything in English or Portuguese.",
+    placeholder: "Type a question", send: "Send", stop: "Stop", new_chat: "New",
+    thinking: "Reading your message...", writing: "Writing... <n> pieces, <r> per second", answered: "<n> pieces in <s> s (<r> per second).",
+    tips: ["What is photosynthesis?", "Explique o que é gravidade.", "Write a short poem about the sea.", "Quais são os planetas do Sistema Solar?", "How do I reverse a list in Python?"],
+    note_title: "What to expect", note_text: "This is a small model by today's standards. It answers general questions well, writes and explains code, and translates, but it can be wrong about facts, numbers and recent events. Check important answers.",
+    cli_title: "Run it on your computer", cli_text: "With VelloScript installed, the terminal version uses every core and is several times faster:",
+    footer: "Made with VelloScript by Prof. Iago Lira. Model: Qwen2.5 0.5B Instruct by the Qwen team (Apache 2.0)."
+  },
+  pt: {
+    loading: "Compilando o programa em VelloScript...",
+    tagline: "Um modelo de linguagem grande rodado por código VelloScript",
+    source: "Código", small_model: "Modelos pequenos",
+    hero_title: "Pergunte qualquer coisa, em português ou inglês",
+    hero_text: "O VeloGPT Big roda o Qwen2.5 0.5B Instruct, um modelo aberto com 494 milhões de parâmetros, no seu navegador. O leitor do arquivo, o tokenizador, o transformer e o amostrador são todos código VelloScript; nada é enviado para um servidor.",
+    chip1: "494 milhões de parâmetros", chip2: "Pesos de 8 bits", chip3: "Português, inglês e outras línguas", chip4: "Roda no seu computador",
+    load_title: "Baixar o modelo", load_text: "O arquivo do modelo tem 676 MB. Ele é baixado uma vez do Hugging Face e fica guardado no navegador para as próximas visitas. Ele precisa de cerca de 1,5 GB de memória, então um computador funciona melhor que um celular.",
+    load_go: "Baixar e começar", load_cached: "Começar (já baixado)", load_forget: "Apagar a cópia guardada",
+    dl: "Baixando: <got> MB de <total> MB (<pct>%)", reading: "Lendo a cópia guardada...", building: "Preparando o modelo...",
+    ready: "Pronto: <p> milhões de parâmetros. Cada resposta é escrita um pedaço por vez, em um núcleo do seu computador.",
+    error: "Não foi possível iniciar o modelo: <e>", forgot: "A cópia guardada foi apagada.",
+    chat_title: "Conversa", chat_hello: "Oi! Eu sou o VeloGPT Big. Pergunte qualquer coisa em português ou inglês.",
+    placeholder: "Digite uma pergunta", send: "Enviar", stop: "Parar", new_chat: "Nova",
+    thinking: "Lendo a sua mensagem...", writing: "Escrevendo... <n> pedaços, <r> por segundo", answered: "<n> pedaços em <s> s (<r> por segundo).",
+    tips: ["O que é fotossíntese?", "Explain what gravity is.", "Escreva um poema curto sobre o mar.", "Quais são os planetas do Sistema Solar?", "Como inverto uma lista em Python?"],
+    note_title: "O que esperar", note_text: "Para os padrões de hoje, este é um modelo pequeno. Ele responde bem perguntas gerais, escreve e explica código e traduz, mas pode errar fatos, números e acontecimentos recentes. Confira as respostas importantes.",
+    cli_title: "Rode no seu computador", cli_text: "Com a VelloScript instalada, a versão do terminal usa todos os núcleos e é várias vezes mais rápida:",
+    footer: "Feito com VelloScript por Prof. Iago Lira. Modelo: Qwen2.5 0.5B Instruct, da equipe Qwen (Apache 2.0)."
+  },
+  es: {
+    loading: "Compilando el programa en VelloScript...",
+    tagline: "Un modelo de lenguaje grande ejecutado por código VelloScript",
+    source: "Código", small_model: "Modelos pequeños",
+    hero_title: "Pregunta lo que quieras, en inglés o portugués",
+    hero_text: "VeloGPT Big ejecuta Qwen2.5 0.5B Instruct, un modelo abierto con 494 millones de parámetros, en tu navegador. El lector del archivo, el tokenizador, el transformer y el muestreador son código VelloScript; no se envía nada a un servidor.",
+    chip1: "494 millones de parámetros", chip2: "Pesos de 8 bits", chip3: "Inglés, portugués, español y más", chip4: "Se ejecuta en tu computadora",
+    load_title: "Descargar el modelo", load_text: "El archivo del modelo tiene 676 MB. Se descarga una vez desde Hugging Face y tu navegador lo guarda para las próximas visitas. Necesita unos 1,5 GB de memoria, así que una computadora funciona mejor que un teléfono.",
+    load_go: "Descargar y empezar", load_cached: "Empezar (ya descargado)", load_forget: "Borrar la copia guardada",
+    dl: "Descargando: <got> MB de <total> MB (<pct>%)", reading: "Leyendo la copia guardada...", building: "Preparando el modelo...",
+    ready: "Listo: <p> millones de parámetros. Cada respuesta se escribe un trozo a la vez, en un núcleo de tu computadora.",
+    error: "No se pudo iniciar el modelo: <e>", forgot: "Se borró la copia guardada.",
+    chat_title: "Conversación", chat_hello: "¡Hola! Soy VeloGPT Big. Pregúntame lo que quieras en inglés o portugués.",
+    placeholder: "Escribe una pregunta", send: "Enviar", stop: "Detener", new_chat: "Nueva",
+    thinking: "Leyendo tu mensaje...", writing: "Escribiendo... <n> trozos, <r> por segundo", answered: "<n> trozos en <s> s (<r> por segundo).",
+    tips: ["¿Qué es la fotosíntesis?", "What is gravity?", "Escreva um poema curto sobre o mar.", "¿Cuáles son los planetas del Sistema Solar?", "How do I reverse a list in Python?"],
+    note_title: "Qué esperar", note_text: "Para los estándares de hoy, este es un modelo pequeño. Responde bien preguntas generales, escribe y explica código y traduce, pero puede equivocarse en hechos, números y eventos recientes. Revisa las respuestas importantes.",
+    cli_title: "Ejecútalo en tu computadora", cli_text: "Con VelloScript instalado, la versión de terminal usa todos los núcleos y es varias veces más rápida:",
+    footer: "Hecho con VelloScript por Prof. Iago Lira. Modelo: Qwen2.5 0.5B Instruct del equipo Qwen (Apache 2.0)."
+  }
+}
+
+let CACHE_NAME = "velogpt-big-v1"
+var page = {lang: "en", chat: nil, busy: false, model: nil}
+
+fn tr(key: str, values = {}) -> str {
+  var s = TEXTS[page.lang][key] ?? TEXTS.en[key] ?? key
+  for k, v in values { s = s.replace_all("<" + k + ">", str(v)) }
+  return s
+}
+
+fn apply_lang() {
+  for node in dom.all("[data-i18n]") {
+    let t = TEXTS[page.lang][node.getAttribute("data-i18n")]
+    if not isnil(t) { node.textContent = t }
+  }
+  for node in dom.all("[data-i18n-ph]") {
+    let t = TEXTS[page.lang][node.getAttribute("data-i18n-ph")]
+    if not isnil(t) { node.setAttribute("placeholder", t) }
+  }
+  show_tips()
+  document.documentElement.lang = page.lang
+}
+
+fn pick_lang() -> str {
+  let q = URLSearchParams(window.location.search).get("lang")
+  if not isnil(q) and q in TEXTS { return q }
+  let saved = localStorage.getItem("velogpt.lang")
+  if not isnil(saved) and saved in TEXTS { return saved }
+  if str(navigator.language).lower().starts_with("pt") { return "pt" }
+  if str(navigator.language).lower().starts_with("es") { return "es" }
+  return "en"
+}
+
+fn wait_frame() = Promise(fn(done) { setTimeout(done, 0) })
+
+# ---------------------------------------------------------------------------
+# Getting the model file (downloaded once, then kept in the browser's cache)
+# ---------------------------------------------------------------------------
+async fn cached_copy() {
+  if isnil(window.caches) { return nil }
+  let cache = await window.caches.open(CACHE_NAME)
+  return await cache.match(BIG_MODEL_URL)
+}
+
+async fn download_model() {
+  let res = await fetch(BIG_MODEL_URL)
+  if not res.ok { throw Error("HTTP {res.status}") }
+  let total = int(res.headers.get("content-length") ?? "0")
+  var bytes = nil
+  if total > 0 { bytes = Uint8Array(total) }
+  var parts = []
+  var got = 0
+  let reader = res.body.getReader()
+  var last = 0.0
+  loop {
+    let r = await reader.read()
+    if r.done { break }
+    if not isnil(bytes) and got + r.value.length <= total {
+      bytes.set(r.value, got)
+    } else {
+      parts.push(r.value)
+    }
+    got += r.value.length
+    if performance.now() - last > 250 {
+      last = performance.now()
+      let pct = if total > 0 { floor(got * 100 / total) } else { 0 }
+      dom.text("#load_status", tr("dl", {got: floor(got / 1048576), total: floor(total / 1048576), pct: pct}))
+      dom.get("#load_bar").value = pct
+    }
+  }
+  if isnil(bytes) or len(parts) > 0 {
+    let all = Uint8Array(got)
+    var at = 0
+    if not isnil(bytes) {
+      all.set(bytes.subarray(0, total), 0)
+      at = total
+    }
+    for p in parts {
+      all.set(p, at)
+      at += p.length
+    }
+    bytes = all
+  }
+  if not isnil(window.caches) {
+    try {
+      let cache = await window.caches.open(CACHE_NAME)
+      await cache.put(BIG_MODEL_URL, Response(bytes, {headers: {"content-type": "application/octet-stream"}}))
+    } catch e {
+      # the browser may not have room to keep it; the model still runs
+      console.warn(e)
+    }
+  }
+  return bytes
+}
+
+async fn start_model() {
+  if page.busy or not isnil(page.chat) { return }
+  page.busy = true
+  dom.attr("#load_go", "disabled", "")
+  dom.get("#load_bar").removeAttribute("hidden")
+  try {
+    var bytes = nil
+    let saved = await cached_copy()
+    if not isnil(saved) {
+      dom.text("#load_status", tr("reading"))
+      await wait_frame()
+      bytes = Uint8Array(await saved.arrayBuffer())
+    } else {
+      bytes = await download_model()
+    }
+    dom.text("#load_status", tr("building"))
+    await wait_frame()
+    let g = gguf_parse(bytes)
+    let tok = big_tokenizer_from_gguf(g.meta)
+    let model = big_load(bytes, 4096)
+    bytes = nil
+    model.pause = wait_frame
+    page.model = model
+    page.chat = big_chat(model, tok)
+    dom.text("#load_status", tr("ready", {p: floor(model.params / 1000000)}))
+    dom.get("#load_bar").setAttribute("hidden", "")
+    dom.get("#chat_card").removeAttribute("hidden")
+    dom.get("#load_go").setAttribute("hidden", "")
+    if len(dom.all("#chat_log .msg")) == 0 { add_bubble("bot", tr("chat_hello")) }
+    dom.get("#chat_input").focus()
+  } catch e {
+    dom.text("#load_status", tr("error", {e: str(e.message)}))
+    dom.get("#load_go").removeAttribute("disabled")
+  }
+  page.busy = false
+}
+
+async fn forget_model() {
+  if not isnil(window.caches) { await window.caches.delete(CACHE_NAME) }
+  dom.text("#load_status", tr("forgot"))
+  await show_load_button()
+}
+
+async fn show_load_button() {
+  let saved = await cached_copy()
+  dom.text("#load_go_text", if isnil(saved) { tr("load_go") } else { tr("load_cached") })
+  if isnil(saved) { dom.get("#load_forget").setAttribute("hidden", "") } else { dom.get("#load_forget").removeAttribute("hidden") }
+}
+
+# ---------------------------------------------------------------------------
+# Chat
+# ---------------------------------------------------------------------------
+fn add_bubble(kind: str, text: str) {
+  let log = dom.get("#chat_log")
+  let b = dom.create("div", {class: "msg " + kind}, text)
+  dom.add(log, b)
+  log.scrollTop = log.scrollHeight
+  return b
+}
+
+fn show_tips() {
+  let box = dom.get("#chat_suggest")
+  box.textContent = ""
+  for tip in TEXTS[page.lang].tips {
+    let btn = dom.create("button", {}, tip)
+    dom.on(btn, "click", fn(e) { send(tip) })
+    dom.add(box, btn)
+  }
+}
+
+async fn send(text: str) {
+  let msg = text.strip()
+  if msg == "" or isnil(page.chat) or page.busy { return }
+  page.busy = true
+  dom.value("#chat_input", "")
+  add_bubble("user", msg)
+  let bubble = add_bubble("bot", "...")
+  dom.attr("#chat_send", "disabled", "")
+  dom.get("#chat_stop").removeAttribute("disabled")
+  dom.text("#chat_status", tr("thinking"))
+  let log = dom.get("#chat_log")
+  var t0 = 0.0
+  var count = 0
+  var written = ""
+  try {
+    await big_ask(page.chat, msg, 512, fn(piece) {
+      if count == 0 { t0 = performance.now() }
+      count += 1
+      written += piece
+      bubble.textContent = written
+      log.scrollTop = log.scrollHeight
+      let secs = (performance.now() - t0) / 1000.0
+      dom.text("#chat_status", tr("writing", {n: count, r: "{count / max(secs, 0.001):.1f}"}))
+    })
+    let secs = (performance.now() - t0) / 1000.0
+    if written.strip() == "" { bubble.textContent = "..." }
+    dom.text("#chat_status", tr("answered", {n: count, s: "{secs:.1f}", r: "{count / max(secs, 0.001):.1f}"}))
+  } catch e {
+    dom.text("#chat_status", tr("error", {e: str(e.message)}))
+  }
+  dom.get("#chat_send").removeAttribute("disabled")
+  dom.attr("#chat_stop", "disabled", "")
+  page.busy = false
+}
+
+# ---------------------------------------------------------------------------
+# Start
+# ---------------------------------------------------------------------------
+page.lang = pick_lang()
+dom.value("#lang", page.lang)
+apply_lang()
+dom.on("#lang", "change", fn(e) {
+  page.lang = dom.value("#lang")
+  localStorage.setItem("velogpt.lang", page.lang)
+  apply_lang()
+  show_load_button()
+})
+dom.on("#load_go", "click", fn(e) { start_model() })
+dom.on("#load_forget", "click", fn(e) { forget_model() })
+dom.on("#chat_send", "click", fn(e) { send(dom.value("#chat_input")) })
+dom.on("#chat_input", "keydown", fn(e) {
+  if e.key == "Enter" { send(dom.value("#chat_input")) }
+})
+dom.on("#chat_stop", "click", fn(e) {
+  if not isnil(page.chat) { page.chat.stop = true }
+})
+dom.on("#chat_new", "click", fn(e) {
+  if isnil(page.chat) or page.busy { return }
+  big_chat_reset(page.chat)
+  dom.text("#chat_log", "")
+  add_bubble("bot", tr("chat_hello"))
+  dom.text("#chat_status", "")
+})
+dom.remove("#velo-loading")
+show_load_button()
