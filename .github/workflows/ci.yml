@@ -29,6 +29,8 @@ jobs:
           node src/cli/velo.js version
       - name: Tests (gradients, cache, tokenizers, learning, saving)
         run: $VELO run velogpt.velo test
+      - name: VeloGPT Big tests (GGUF reader, tokenizer, transformer, sampling)
+        run: $VELO run --release velogpt-big.velo test
       - name: Train a tiny model
         run: $VELO run --release velogpt.velo train --limit 80000 --steps 40 --batch 8 --context 32 --dim 32 --layers 1 --eval-every 20 --sample-every 0 --out "$RUNNER_TEMP/tiny.json"
       - name: Train a tiny BPE model
@@ -46,6 +48,11 @@ jobs:
         run: |
           $VELO run tools/build-web.velo --velojs "$RUNNER_TEMP/velo-lang/web/assets/velo.js" --out site
           $VELO build site/velogpt-web.velo --web -o "$RUNNER_TEMP/web-check"
+          $VELO build site/velogpt-big-web.velo --web -o "$RUNNER_TEMP/web-check-big"
+      - name: Test the VeloGPT Big page (jsdom, tiny model)
+        run: |
+          $VELO run velogpt-big.velo tiny "$RUNNER_TEMP/tiny.gguf"
+          JSDOM_PATH="$RUNNER_TEMP/velo-lang/node_modules/jsdom/lib/api.js" node tools/test-big-page.mjs site "$RUNNER_TEMP/tiny.gguf"
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3
         with:

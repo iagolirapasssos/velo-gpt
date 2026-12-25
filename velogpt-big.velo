@@ -292,6 +292,25 @@ fn quantize_block(block: [float], w: [int], sc: [float], w0: int, s0: int) {
   }
 }
 
+fn tensor_bytes(info) -> int {
+  var n = 1
+  for d in info.dims { n *= d }
+  if info.kind == GGUF_Q8_0 { return n // 32 * 34 }
+  if info.kind == GGUF_F16 { return n * 2 }
+  return n * 4
+}
+
+fn same_bytes(bytes: [int], a, b) -> bool {
+  if a.kind != b.kind or tensor_bytes(a) != tensor_bytes(b) { return false }
+  let n = tensor_bytes(a)
+  let oa = a.offset
+  let ob = b.offset
+  for i in 0..n {
+    if bytes[oa + i] != bytes[ob + i] { return false }
+  }
+  return true
+}
+
 # A vector of plain numbers (norm weights and biases).
 fn get_vector(bytes, info) {
   var n = 1
@@ -525,11 +544,14 @@ fn big_load(file_bytes, ctx: int = 2048, pool = nil, floats = nil, bytes = nil, 
   m.emb = new_mat(m.vocab, m.dim)
   put_tensor(file_bytes, emb_info, m.emb, 0)
   m.params = m.vocab * m.dim
+  m.head = m.emb
   if ts.has("output.weight") {
-    m.head = new_mat(m.vocab, m.dim)
-    put_tensor(file_bytes, tinfo("output.weight"), m.head, 0)
-  } else {
-    m.head = m.emb
+    let out_info = tinfo("output.weight")
+    # many files repeat the embeddings as the output layer; keep one copy then
+    if not same_bytes(file_bytes, emb_info, out_info) {
+      m.head = new_mat(m.vocab, m.dim)
+      put_tensor(file_bytes, out_info, m.head, 0)
+    }
   }
   m.out_norm = get_vector(file_bytes, tinfo("output_norm.weight"))
   let kvd = m.kv_heads * m.hd
@@ -1097,15 +1119,19 @@ async fn answer_one(c: BigChat, text: str, o) {
   print("You: {text}")
   print("VeloGPT: ", end: "")
   let t0 = time.now()
-  let start = c.model.pos
+  var t1 = 0.0
   var count = 0
   let reply = await big_ask(c, text, int(o.tokens), fn(piece) {
+    if count == 0 { t1 = time.now() }
     count += 1
     print(piece, end: "")
   })
-  let secs = (time.now() - t0) / 1000.0
+  let t2 = time.now()
   print("")
-  print("({count} tokens in {secs:.1f} s, {count / max(secs, 0.001):.1f} tokens/s)")
+  if count > 0 {
+    let gen = max((t2 - t1) / 1000.0, 0.001)
+    print("(read the message in {(t1 - t0) / 1000.0:.1f} s, then {count} pieces in {gen:.1f} s: {count / gen:.1f} per second)")
+  }
   print("")
   return reply
 }
@@ -1434,7 +1460,7 @@ fn tiny_test_model() {
     ["general.architecture", 8, "qwen2"], ["general.name", 8, "tiny test"],
     ["qwen2.embedding_length", 4, dim], ["qwen2.block_count", 4, 2],
     ["qwen2.feed_forward_length", 4, ffn], ["qwen2.attention.head_count", 4, heads],
-    ["qwen2.attention.head_count_kv", 4, kvh], ["qwen2.context_length", 4, 128],
+    ["qwen2.attention.head_count_kv", 4, kvh], ["qwen2.context_length", 4, 1024],
     ["qwen2.rope.freq_base", 6, 1000000.0], ["qwen2.attention.layer_norm_rms_epsilon", 6, 0.000001],
     ["tokenizer.ggml.model", 8, "gpt2"], ["tokenizer.ggml.tokens", 9, 8, pieces],
     ["tokenizer.ggml.merges", 9, 8, merges], ["tokenizer.ggml.token_type", 9, 5, kinds]

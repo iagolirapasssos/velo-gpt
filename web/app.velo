@@ -8,6 +8,7 @@ use dom
 let TEXTS = {
   en: {
     chat_hello: "Hi! I am VeloGPT. Talk to me in English or Portuguese.",
+    big_title: "New: VeloGPT Big answers any question", big_text: "A large open model (Qwen2.5 0.5B Instruct, 494 million parameters) run by VelloScript code in your browser, in English and Portuguese.", big_open: "Open VeloGPT Big",
     tab_chat: "Chat", tab_write: "Write stories", tab_train: "Train your own",
     chat_title: "Chat in English and Portuguese", chat_text: "A small chat model trained on conversations in English and Portuguese, also written only in Velo. It knows greetings, programming, AI, some science and the Velo language. It is small, so keep questions simple.",
     chat_placeholder: "Type a message", send: "Send", chat_new: "New", chat_loading: "Loading the chat model...", chat_ready: "Answered in <ms> ms.", chat_error: "Could not load the chat model: <e>",
@@ -37,6 +38,7 @@ let TEXTS = {
   },
   pt: {
     chat_hello: "Oi! Eu sou o VeloGPT. Converse comigo em português ou inglês.",
+    big_title: "Novo: o VeloGPT Big responde qualquer pergunta", big_text: "Um modelo aberto grande (Qwen2.5 0.5B Instruct, 494 milhões de parâmetros) rodado por código VelloScript no seu navegador, em português e inglês.", big_open: "Abrir o VeloGPT Big",
     tab_chat: "Conversar", tab_write: "Escrever histórias", tab_train: "Treinar o seu",
     chat_title: "Chat em inglês e português", chat_text: "Um modelo de conversa pequeno treinado com conversas em inglês e português, também escrito só em Velo. Ele conhece cumprimentos, programação, IA, um pouco de ciência e a linguagem Velo. É pequeno, então faça perguntas simples.",
     chat_placeholder: "Digite uma mensagem", send: "Enviar", chat_new: "Nova", chat_loading: "Carregando o modelo de conversa...", chat_ready: "Respondido em <ms> ms.", chat_error: "Não foi possível carregar o modelo de conversa: <e>",
@@ -66,6 +68,7 @@ let TEXTS = {
   },
   es: {
     chat_hello: "¡Hola! Soy VeloGPT. Háblame en portugués o inglés.",
+    big_title: "Nuevo: VeloGPT Big responde cualquier pregunta", big_text: "Un modelo abierto grande (Qwen2.5 0.5B Instruct, 494 millones de parámetros) ejecutado por código VelloScript en tu navegador, en inglés y portugués.", big_open: "Abrir VeloGPT Big",
     tab_chat: "Conversar", tab_write: "Escribir historias", tab_train: "Entrenar el tuyo",
     chat_title: "Chat en inglés y portugués", chat_text: "Un modelo de conversación pequeño entrenado con conversaciones en inglés y portugués, también escrito solo en Velo. Conoce saludos, programación, IA, algo de ciencia y el lenguaje Velo. Es pequeño, así que haz preguntas simples (no habla español).",
     chat_placeholder: "Escribe un mensaje", send: "Enviar", chat_new: "Nueva", chat_loading: "Cargando el modelo de conversación...", chat_ready: "Respondido en <ms> ms.", chat_error: "No se pudo cargar el modelo de conversación: <e>",

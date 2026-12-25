@@ -45,5 +45,5 @@ jobs:
       - name: Compare with the reference (transformers)
         run: |
           pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet transformers gguf
+          pip install --quiet transformers gguf accelerate
           BIG_GGUF="$PWD/models/big/qwen2.5-0.5b-instruct-q8_0.gguf" python tools/check-big.py tools/big-checks.json "$RUNNER_TEMP/probe.json"

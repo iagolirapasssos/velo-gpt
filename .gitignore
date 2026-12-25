@@ -2,3 +2,4 @@ site/
 node_modules/
 .velo-cache/
 *.log
+models/big/
